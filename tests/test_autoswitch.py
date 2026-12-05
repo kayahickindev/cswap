@@ -4198,6 +4198,45 @@ class TestFiveHourSeatsFirst:
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 7
 
+    def test_drain_first_keeps_a_seat_that_still_has_room(self, temp_home):
+        """Same fleet as the test above, with autoswitch.drainFirst on: the
+        sooner week no longer pulls a seat off a 5h window that has room."""
+        h = self._fleet(temp_home, 9, strategy="consume-first", drain_first=True)
+        outcome = h.tick_with_usage({
+            "7": _seat_now(10, 10, 5, 44),
+            "9": _seat_now(20, 12, 8, 81),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 9
+
+    def test_drain_first_keeps_a_max_week_over_a_sooner_max_week(self, temp_home):
+        h = self._fleet(temp_home, 3, strategy="consume-first", drain_first=True)
+        outcome = h.tick_with_usage({
+            "1": _max_now(30, 5, 60),
+            "3": _max_now(30, 5, 136),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+
+    def test_drain_first_still_hands_a_max_account_back_to_a_seat(self, temp_home):
+        h = self._fleet(temp_home, 1, strategy="consume-first", drain_first=True)
+        outcome = h.tick_with_usage({
+            "1": _max_now(30, 5, 60),
+            "5": _seat_now(40, 10, 23, 82),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 5
+
+    def test_drain_first_at_the_line_still_picks_the_sooner_week(self, temp_home):
+        h = self._fleet(temp_home, 9, strategy="consume-first", drain_first=True)
+        outcome = h.tick_with_usage({
+            "7": _seat_now(10, 10, 5, 44),
+            "8": _seat_now(10, 10, 5, 120),
+            "9": _seat_now(99, 12, 8, 81),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 7
+
     def test_a_max_account_keeps_working_while_every_seat_is_nearly_full(
         self, temp_home
     ):

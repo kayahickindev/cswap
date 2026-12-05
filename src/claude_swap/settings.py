@@ -76,6 +76,13 @@ class AutoSwitchSettings:
     # After a switch, prompt Herdr-hosted Claude Code sessions that stopped on
     # a usage limit to continue on the new login.
     resume_stalled: bool = True
+    # Below the switch line, stay on the active login instead of moving to
+    # another of its kind whose week ends sooner. Every switch makes each live
+    # session write its whole context again, so a move that only reorders two
+    # like accounts costs more than it saves. Seats still go first (a
+    # weekly-only account hands back to a seat with 5h room) and a closing
+    # week still takes over; at the line the hand-off still picks by reset.
+    drain_first: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,6 +173,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "weeklyThreshold", "weekly_threshold", "float", 0.0, 99.9,
             help="Switch line for the 7d window in pct (0 = same as threshold)",
+        ),
+        SettingSpec(
+            "autoswitch", "drainFirst", "drain_first", "bool",
+            help="Below the line, stay put instead of moving to a like account whose week ends sooner",
         ),
         SettingSpec(
             "autoswitch", "resumeStalled", "resume_stalled", "bool",

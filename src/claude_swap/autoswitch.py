@@ -2913,6 +2913,11 @@ class AutoSwitchEngine:
                                 usage.get(num)
                             ):
                                 continue
+                        elif self.settings.drain_first:
+                            # Two of a kind and the active one still has
+                            # room: drain it. The reset rule still orders the
+                            # hand-off once it reaches the line.
+                            continue
                         elif (
                             reset_ts is None
                             or active_reset_ts is None
