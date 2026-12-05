@@ -126,11 +126,34 @@ RESULT: failed <one short reason>
 """
 
 
-def _mail_url(email: str) -> str:
+def _mail_url(email: str, mailbox: str | None = None) -> str:
+    """Gmail search for the sign-in mail sent to ``email``, in the browser's
+    Gmail account ``mailbox`` (its first account when None)."""
     from urllib.parse import quote
 
     query = f'in:anywhere newer_than:1h "secure link to Claude" to:{email}'
-    return "https://mail.google.com/mail/u/0/#search/" + quote(query, safe="")
+    base = f"u/?authuser={quote(mailbox, safe='')}" if mailbox else "u/0/"
+    return f"https://mail.google.com/mail/{base}#search/" + quote(query, safe="")
+
+
+def parse_mailboxes(default: str | None, pairs: list[str]) -> dict[str, str]:
+    """Where each account's sign-in mail is read: {account email: Gmail
+    account}, with the default under ''. ``pairs`` are ACCOUNT=MAILBOX."""
+    out: dict[str, str] = {}
+    if default:
+        out[""] = default.strip()
+    for pair in pairs:
+        account, sep, mailbox = pair.partition("=")
+        if not sep or not account.strip() or not mailbox.strip():
+            raise ValueError(f"expected ACCOUNT=MAILBOX, got {pair!r}")
+        out[account.strip().lower()] = mailbox.strip()
+    return out
+
+
+def mailbox_for(mailboxes: dict[str, str] | None, email: str) -> str | None:
+    if not mailboxes:
+        return None
+    return mailboxes.get(email.lower(), mailboxes.get(""))
 
 
 @dataclass(frozen=True)
@@ -274,9 +297,13 @@ def _org_label(slot: Slot) -> str:
     return slot.org_name
 
 
-def claude_prompt(slot: Slot, url: str, allow_switch: bool) -> str:
+def claude_prompt(
+    slot: Slot, url: str, allow_switch: bool, mailboxes: dict[str, str] | None = None,
+) -> str:
     if allow_switch:
-        mail = _MAIL_STEPS.format(mail_url=_mail_url(slot.email))
+        mail = _MAIL_STEPS.format(
+            mail_url=_mail_url(slot.email, mailbox_for(mailboxes, slot.email)),
+        )
         other = _OTHER_SWITCH.format(email=slot.email, mail_steps=mail)
     else:
         other = _OTHER_STOP
@@ -285,12 +312,15 @@ def claude_prompt(slot: Slot, url: str, allow_switch: bool) -> str:
     )
 
 
-def _browser_argv(browser: str, slot: Slot, url: str, claude_bin: str, allow_switch: bool) -> list[str] | None:
+def _browser_argv(
+    browser: str, slot: Slot, url: str, claude_bin: str, allow_switch: bool,
+    mailboxes: dict[str, str] | None = None,
+) -> list[str] | None:
     """Command that approves the link, or None for by-hand mode."""
     if not browser or browser == "manual":
         return None
     if browser == "claude":
-        return _claude_argv(claude_bin, claude_prompt(slot, url, allow_switch))
+        return _claude_argv(claude_bin, claude_prompt(slot, url, allow_switch, mailboxes))
     return shlex.split(browser)
 
 
@@ -318,12 +348,16 @@ def _keep_log(switcher, source: Path, name: str) -> None:
         pass
 
 
-def restore_home(switcher, email: str, *, timeout_s: float = 420.0, claude_bin: str | None = None) -> str:
+def restore_home(
+    switcher, email: str, *, timeout_s: float = 420.0, claude_bin: str | None = None,
+    mailboxes: dict[str, str] | None = None,
+) -> str:
     """Sign the browser's claude.ai back in as ``email`` after renewals that
     switched it. Returns the browser step's RESULT line ('' when it left none)."""
     claude_bin = claude_bin or shutil.which("claude") or "claude"
     prompt = _HOME_PROMPT.format(
-        email=email, mail_steps=_MAIL_STEPS.format(mail_url=_mail_url(email)),
+        email=email,
+        mail_steps=_MAIL_STEPS.format(mail_url=_mail_url(email, mailbox_for(mailboxes, email))),
     )
     work = Path(tempfile.mkdtemp(prefix="cswap-renew-home-"))
     log = work / "browser.log"
@@ -398,6 +432,7 @@ def renew_slot(
     *,
     browser: str = "manual",
     allow_switch: bool = False,
+    mailboxes: dict[str, str] | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     say=print,
     claude_bin: str | None = None,
@@ -442,7 +477,7 @@ def renew_slot(
         if not link:
             return Outcome(slot, False, "claude auth login did not produce an approval link")
 
-        argv = _browser_argv(browser, slot, link, claude_bin, allow_switch)
+        argv = _browser_argv(browser, slot, link, claude_bin, allow_switch, mailboxes)
         if argv is None:
             say(f"Approve this link in a browser signed in to claude.ai as {slot.email}:")
             say(f"  {link}")
@@ -614,6 +649,20 @@ def main(argv: list[str], prog: str = "cswap") -> int:
         ),
     )
     parser.add_argument(
+        "--mailbox", default=os.environ.get("CSWAP_RENEW_MAILBOX"), metavar="GMAIL",
+        help=(
+            "With --allow-switch: the Gmail account in that browser where the sign-in "
+            "mails arrive. Default: $CSWAP_RENEW_MAILBOX, else the browser's first Gmail account"
+        ),
+    )
+    parser.add_argument(
+        "--mailbox-for", action="append", default=[], metavar="ACCOUNT=GMAIL",
+        help=(
+            "An account whose sign-in mail arrives in a different Gmail account "
+            "(repeatable). Also $CSWAP_RENEW_MAILBOX_FOR, comma-separated"
+        ),
+    )
+    parser.add_argument(
         "--include-active", action="store_true",
         help=(
             "Also renew the active login. Skipped by default: the live session still holds "
@@ -631,6 +680,11 @@ def main(argv: list[str], prog: str = "cswap") -> int:
     parser.add_argument("--json", action="store_true", help="Machine-readable output")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
+    env_pairs = [p for p in os.environ.get("CSWAP_RENEW_MAILBOX_FOR", "").split(",") if p.strip()]
+    try:
+        mailboxes = parse_mailboxes(args.mailbox, [*env_pairs, *args.mailbox_for])
+    except ValueError as exc:
+        parser.error(str(exc))
 
     from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -695,6 +749,7 @@ def main(argv: list[str], prog: str = "cswap") -> int:
             continue
         outcome = renew_slot(
             switcher, slot, browser=args.browser, allow_switch=args.allow_switch,
+            mailboxes=mailboxes,
             timeout_s=args.timeout, say=say,
         )
         outcomes.append(outcome)
@@ -704,7 +759,7 @@ def main(argv: list[str], prog: str = "cswap") -> int:
             say(f"  not renewed: {outcome.detail}")
 
     if outcomes and args.browser == "claude" and args.allow_switch and args.home:
-        result = restore_home(switcher, args.home)
+        result = restore_home(switcher, args.home, mailboxes=mailboxes)
         say(f"browser back on {args.home}: {result or 'no result reported'}")
 
     failed = [o for o in outcomes if not o.ok]

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
+
 from claude_swap import renew
 from claude_swap.renew import Slot
 
@@ -104,3 +106,16 @@ def test_run_lock_is_exclusive(tmp_path):
     again = renew._run_lock(sw)
     assert again is not None
     again.close()
+
+
+def test_mailbox_routing_picks_the_gmail_account_per_login():
+    boxes = renew.parse_mailboxes("work@example.com", ["Me@Gmail.com=me@gmail.com"])
+    assert renew.mailbox_for(boxes, "me@gmail.com") == "me@gmail.com"
+    assert renew.mailbox_for(boxes, "alias@example.com") == "work@example.com"
+    assert renew.mailbox_for({}, "alias@example.com") is None
+    assert "/mail/u/0/#search/" in renew._mail_url("a@example.com")
+    url = renew._mail_url("me@gmail.com", "me@gmail.com")
+    assert "/mail/u/?authuser=me%40gmail.com#search/" in url
+    assert "to%3Ame%40gmail.com" in url
+    with pytest.raises(ValueError):
+        renew.parse_mailboxes(None, ["no-equals-sign"])
