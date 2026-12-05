@@ -41,6 +41,7 @@ from claude_swap.session import keychain_service_name
 DEFAULT_DUE_DAYS = 5.0
 DEFAULT_TIMEOUT_S = 600.0
 LINK_WAIT_S = 45.0
+TIDY_WAIT_S = 90.0
 DAY_S = 86400.0
 ALERT_EVERY_S = 20 * 3600.0
 
@@ -505,6 +506,14 @@ def renew_slot(
                 if time.time() - driver_done_at > 20:
                     break
             time.sleep(1)
+
+        if driver is not None and driver.poll() is None and login.poll() is not None:
+            # The sign-in landed the moment the link was approved. Let the
+            # browser step close its tabs before the cleanup below stops it.
+            try:
+                driver.wait(timeout=TIDY_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
 
         status = _auth_status(claude_bin, env)
         problem = identity_problem(slot, status)
