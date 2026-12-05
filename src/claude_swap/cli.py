@@ -1379,6 +1379,10 @@ def main() -> None:
     if argv and argv[0] == "unclaimed":
         _unclaimed_command(argv[1:])
         return
+    if argv and argv[0] == "renew":
+        from claude_swap import renew
+
+        sys.exit(renew.main(argv[1:], prog=_prog_name()))
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
         return
@@ -1431,6 +1435,7 @@ Commands:
   %(prog)s chrome [setup|status|test] keep Chrome on one account while sessions switch
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
+  %(prog)s renew [NUM|EMAIL|--due]    show when logins end, or sign one in again
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
@@ -1797,6 +1802,18 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 show_token_status=args.token_status,
                 json_output=args.json,
             )
+            if args.json and isinstance(payload, dict):
+                from claude_swap import renew
+
+                renew.add_login_ends(switcher, payload)
+            if not args.json:
+                from claude_swap import renew
+
+                soon = renew.ending_soon_lines(switcher)
+                if soon:
+                    print(printer.bolded("Sign-in ending soon (renew with: cswap renew <num>):"))
+                    for line in soon:
+                        print(line)
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
 

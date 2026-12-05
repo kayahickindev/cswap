@@ -247,6 +247,21 @@ cswap add
 
 This will update the stored credentials without creating a duplicate.
 
+### Renew a login before it ends
+
+A Claude Code login has a fixed end date, about four weeks after the sign-in. Refreshing does not move it; past that date the slot reads "re-login needed". `cswap renew` shows the dates and signs a slot in again without touching your live session or any other slot:
+
+```bash
+cswap renew                       # when each login ends
+cswap renew 3                     # sign slot 3 in again now (prints a link to approve)
+cswap renew --due 5               # renew every slot that ends within 5 days
+cswap renew --due --browser claude --allow-switch --home you@example.com
+```
+
+The link has to be approved in a browser signed in to claude.ai as that account. `--browser manual` (the default) prints it and waits. `--browser claude` has a headless Claude approve it with the pinned Chrome tools (`cswap chrome setup`); with `--allow-switch` it also signs the browser in as the slot's account using claude.ai's emailed link, read from Gmail in that browser, and `--home` signs the browser back in as your usual account afterwards. Anything else is run as your own command with `CSWAP_RENEW_URL`, `CSWAP_RENEW_EMAIL`, `CSWAP_RENEW_ORG` and `CSWAP_RENEW_SLOT` set. `CSWAP_RENEW_CLAUDE_ARGS` adds arguments to the headless Claude (for example `--model sonnet`).
+
+A sign-in approved as the wrong account or organization is thrown away, never stored. The active login is skipped until another login is active (`--include-active` overrides). `--on-fail CMD` runs your command with a one-line summary when a login that ends within two days could not be renewed. `cswap list` names logins ending within five days, and `cswap list --json` carries `loginEndsAt` per account. Schedule `cswap renew --due` daily (launchd, cron) to keep every slot alive.
+
 ### Other commands
 
 ```bash

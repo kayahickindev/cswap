@@ -1,0 +1,728 @@
+"""Sign a slot in again before its login ends (``cswap renew``).
+
+A Claude Code login carries a fixed end date, about four weeks after the
+sign-in (``refreshTokenExpiresAt`` in the stored credential). Refreshing the
+access token does not move it. Past that date the slot reads "re-login
+needed" and stays dead until someone signs in again.
+
+``cswap renew`` makes a fresh sign-in for a slot without touching the live
+session or any other slot:
+
+1. ``claude auth login`` runs in a throwaway config folder, with ``open``
+   replaced by a shim that records the approval link instead of opening it.
+2. The link is approved in a browser signed in to claude.ai as that account:
+   by hand (the link is printed), by a command of yours (``--browser CMD``),
+   or by a headless Claude driving the pinned Chrome tools (``--browser
+   claude``, see ``cswap chrome``).
+3. The new sign-in is checked against the slot's email and organization. A
+   sign-in for anyone else is thrown away, never stored.
+4. ``cswap add`` runs against the throwaway folder, which refreshes the slot in
+   place, and the folder and its Keychain item are removed. The folder is
+   never signed out: ``auth logout`` would revoke the token just stored.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from claude_swap.chrome import STRIPPED_ENV, ChromePin
+from claude_swap.session import keychain_service_name
+
+DEFAULT_DUE_DAYS = 5.0
+DEFAULT_TIMEOUT_S = 600.0
+LINK_WAIT_S = 45.0
+DAY_S = 86400.0
+ALERT_EVERY_S = 20 * 3600.0
+
+_SHIM = """#!/bin/sh
+# cswap renew: record the approval link instead of opening a browser.
+printf '%s\\n' "$@" >> "$CSWAP_RENEW_LINK_FILE"
+"""
+
+_CLAUDE_PROMPT = """\
+You are finishing a Claude Code sign-in in the user's Chrome. Use only the \
+browser tools. Work in tabs that you open yourself and never touch any other \
+tab.
+
+Target account: {email}
+Target organization: {org_label}
+
+Steps:
+1. Open this link in a new tab: {url}
+2. Read the page. If it is an organization picker or a page titled "Claude \
+Code would like to connect to your Claude chat account", and its footer says \
+"Logged in as {email}", go to step 3. If it is a "Log in" page, or the footer \
+names any other account: {other_account}
+3. If the page asks you to select an organization, pick {org_label}.
+4. On "Claude Code would like to connect to your Claude chat account", check \
+the footer still says {email}, then click Authorize.
+5. Wait until the page says the sign-in was successful or moves to a \
+localhost page.
+6. Close every tab you opened or that opened from your clicks, including the \
+success page.
+
+Rules: never type a password, never approve for any other account or \
+organization, and do nothing outside these steps.
+
+End your reply with exactly one line:
+RESULT: ok
+RESULT: needs-sign-in <the account the browser was signed in to, or none>
+RESULT: failed <one short reason>
+"""
+
+_OTHER_STOP = (
+    "do not continue. Close your tab and end with the needs-sign-in line."
+)
+
+_MAIL_STEPS = """\
+Open another new tab at {mail_url}
+      It lists messages titled "Your secure link to Claude is here | <date \
+and time>". Use only one that arrived after you asked for the link. If it is \
+not there yet, reload that search every 15 seconds for up to 2 minutes. Open \
+the newest message and click its "Sign in" link. That opens one more tab, \
+which signs the browser in."""
+
+_OTHER_SWITCH = """\
+sign this browser in to claude.ai as {email} with an emailed link:
+   a. If the footer names another account, click "Switch account". You land \
+on a "Log in" page.
+   b. On the "Log in" page make sure the email field holds {email} (type it \
+if it does not) and click "Continue with email". The page then says a link \
+was sent.
+   c. {mail_steps} It then returns to the page from step 1; use that tab from \
+here on. If no message arrives, close your tabs and end with the \
+needs-sign-in line.
+   d. Continue at step 3. The footer must now say {email}."""
+
+_HOME_PROMPT = """\
+Make sure the user's Chrome is signed in to claude.ai as {email}. Use only \
+the browser tools. Work in tabs that you open yourself and never touch any \
+other tab.
+
+1. Open https://claude.ai in a new tab and read which account is signed in \
+(the account menu in the bottom left corner shows the email).
+2. If it is {email}, close your tab and end with: RESULT: ok
+3. Otherwise log out from that account menu. On the "Log in" page enter \
+{email} and click "Continue with email".
+4. {mail_steps}
+5. Check claude.ai now shows {email}, then close every tab you opened or that \
+opened from your clicks.
+
+Rules: never type a password and do nothing outside these steps.
+
+End your reply with exactly one line:
+RESULT: ok
+RESULT: failed <one short reason>
+"""
+
+
+def _mail_url(email: str) -> str:
+    from urllib.parse import quote
+
+    query = f'in:anywhere newer_than:1h "secure link to Claude" to:{email}'
+    return "https://mail.google.com/mail/u/0/#search/" + quote(query, safe="")
+
+
+@dataclass(frozen=True)
+class Slot:
+    num: str
+    email: str
+    org_name: str
+    org_uuid: str
+    ends_at: float | None  # epoch seconds; None = unknown or no end date
+
+    @property
+    def label(self) -> str:
+        org = f" [{self.org_name}]" if self.org_name else ""
+        return f"{self.num}: {self.email}{org}"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    slot: Slot
+    ok: bool
+    detail: str
+    ends_at: float | None = None
+
+    def to_json(self) -> dict:
+        return {
+            "number": self.slot.num,
+            "email": self.slot.email,
+            "organizationName": self.slot.org_name,
+            "ok": self.ok,
+            "detail": self.detail,
+            "loginEndsAt": _iso(self.ends_at),
+        }
+
+
+# -- end dates ---------------------------------------------------------------
+
+
+def login_end(credentials: str | None) -> float | None:
+    """Epoch seconds at which a stored login ends, or None when it has no end
+    date on record (a setup-token, an API key, an unreadable credential)."""
+    if not credentials:
+        return None
+    try:
+        data = json.loads(credentials)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    oauth = data.get("claudeAiOauth", data)
+    if not isinstance(oauth, dict):
+        return None
+    raw = oauth.get("refreshTokenExpiresAt")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+        return None
+    return raw / 1000.0 if raw > 1e11 else float(raw)
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def describe_end(ends_at: float | None, now: float) -> str:
+    """"ends Dec 12, 9:30 PM (in 6d)" in local time."""
+    if ends_at is None:
+        return "no end date on record"
+    local = time.localtime(ends_at)
+    hour = int(time.strftime("%I", local))
+    when = f"{time.strftime('%b', local)} {local.tm_mday}, {hour}:{time.strftime('%M %p', local)}"
+    left = ends_at - now
+    if left <= 0:
+        return f"ended {when}"
+    if left < 2 * 3600:
+        span = f"{max(1, int(left // 60))}m"
+    elif left < 2 * DAY_S:
+        span = f"{int(left // 3600)}h"
+    else:
+        span = f"{int(left // DAY_S)}d"
+    return f"ends {when} (in {span})"
+
+
+def slots(switcher) -> list[Slot]:
+    """Every managed slot with its login end date."""
+    data = switcher._get_sequence_data_migrated() or {}
+    out: list[Slot] = []
+    accounts = data.get("accounts", {})
+    for num in sorted(accounts, key=lambda n: (not str(n).isdigit(), int(n) if str(n).isdigit() else 0)):
+        account = accounts[num]
+        email = account.get("email", "")
+        try:
+            creds = switcher.read_account_credentials(str(num), email)
+        except Exception:
+            creds = ""
+        out.append(Slot(
+            num=str(num),
+            email=email,
+            org_name=account.get("organizationName", "") or "",
+            org_uuid=account.get("organizationUuid", "") or "",
+            ends_at=login_end(creds),
+        ))
+    return out
+
+
+def due(all_slots: list[Slot], days: float, now: float) -> list[Slot]:
+    """Slots whose login ends within ``days`` (or already has)."""
+    return [s for s in all_slots if s.ends_at is not None and s.ends_at - now <= days * DAY_S]
+
+
+def ending_soon_lines(switcher, days: float = DEFAULT_DUE_DAYS, now: float | None = None) -> list[str]:
+    """Footer for ``cswap list``: one line per slot inside the renew window."""
+    now = time.time() if now is None else now
+    try:
+        soon = due(slots(switcher), days, now)
+    except Exception:
+        return []
+    return [f"  {s.label}: sign-in {describe_end(s.ends_at, now)}" for s in soon]
+
+
+def add_login_ends(switcher, payload: dict) -> None:
+    """Add ``loginEndsAt`` (ISO 8601, UTC) to each ``cswap list --json`` row
+    whose login has an end date on record. Never raises: the list must print."""
+    try:
+        ends = {s.num: s.ends_at for s in slots(switcher)}
+        for row in payload.get("accounts") or []:
+            ts = ends.get(str(row.get("number")))
+            if ts is not None:
+                row["loginEndsAt"] = _iso(ts)
+    except Exception:
+        pass
+
+
+# -- one renewal ---------------------------------------------------------------
+
+
+def _org_label(slot: Slot) -> str:
+    """What the organization picker calls this slot's organization."""
+    personal = f"{slot.email}'s organization".lower()
+    if not slot.org_name or slot.org_name.lower() == personal:
+        return "Personal (the account's own organization, not a team)"
+    return slot.org_name
+
+
+def claude_prompt(slot: Slot, url: str, allow_switch: bool) -> str:
+    if allow_switch:
+        mail = _MAIL_STEPS.format(mail_url=_mail_url(slot.email))
+        other = _OTHER_SWITCH.format(email=slot.email, mail_steps=mail)
+    else:
+        other = _OTHER_STOP
+    return _CLAUDE_PROMPT.format(
+        email=slot.email, org_label=_org_label(slot), url=url, other_account=other,
+    )
+
+
+def _browser_argv(browser: str, slot: Slot, url: str, claude_bin: str, allow_switch: bool) -> list[str] | None:
+    """Command that approves the link, or None for by-hand mode."""
+    if not browser or browser == "manual":
+        return None
+    if browser == "claude":
+        return _claude_argv(claude_bin, claude_prompt(slot, url, allow_switch))
+    return shlex.split(browser)
+
+
+def _claude_argv(claude_bin: str, prompt: str) -> list[str]:
+    server = ChromePin().server_name
+    extra = shlex.split(os.environ.get("CSWAP_RENEW_CLAUDE_ARGS", ""))
+    return [
+        claude_bin, "-p", prompt,
+        "--allowedTools", f"mcp__{server}",
+        "--no-session-persistence", *extra,
+    ]
+
+
+def _keep_log(switcher, source: Path, name: str) -> None:
+    """Keep the browser step's output for a failed run (newest 20 kept)."""
+    try:
+        logs = Path(switcher.backup_dir) / "renew-logs"
+        logs.mkdir(mode=0o700, exist_ok=True)
+        target = logs / f"{time.strftime('%Y%m%d-%H%M%S')}-{name}.log"
+        shutil.copyfile(source, target)
+        target.chmod(0o600)
+        for old in sorted(logs.glob("*.log"))[:-20]:
+            old.unlink()
+    except OSError:
+        pass
+
+
+def restore_home(switcher, email: str, *, timeout_s: float = 420.0, claude_bin: str | None = None) -> str:
+    """Sign the browser's claude.ai back in as ``email`` after renewals that
+    switched it. Returns the browser step's RESULT line ('' when it left none)."""
+    claude_bin = claude_bin or shutil.which("claude") or "claude"
+    prompt = _HOME_PROMPT.format(
+        email=email, mail_steps=_MAIL_STEPS.format(mail_url=_mail_url(email)),
+    )
+    work = Path(tempfile.mkdtemp(prefix="cswap-renew-home-"))
+    log = work / "browser.log"
+    try:
+        with open(log, "wb") as out:
+            subprocess.run(
+                _claude_argv(claude_bin, prompt), env=_clean_env(), stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.STDOUT, timeout=timeout_s, check=False,
+            )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    result = _driver_result(log)
+    if result != "RESULT: ok":
+        _keep_log(switcher, log, "home")
+    shutil.rmtree(work, ignore_errors=True)
+    return result
+
+
+def _clean_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in STRIPPED_ENV and k != "CLAUDE_CONFIG_DIR"}
+
+
+def _read_link(link_file: Path) -> str | None:
+    try:
+        for line in link_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("http"):
+                return line
+    except OSError:
+        pass
+    return None
+
+
+def _auth_status(claude_bin: str, env: dict[str, str]) -> dict:
+    try:
+        proc = subprocess.run(
+            [claude_bin, "auth", "status"], env=env, capture_output=True,
+            text=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def identity_problem(slot: Slot, status: dict) -> str | None:
+    """Why a finished sign-in must not be stored in ``slot`` (None = it matches)."""
+    if not status.get("loggedIn"):
+        return "the sign-in did not complete"
+    email = str(status.get("email", ""))
+    if email.lower() != slot.email.lower():
+        return f"the browser approved as {email or 'an unknown account'}, not {slot.email}"
+    org_id = str(status.get("orgId", "") or "")
+    if slot.org_uuid and org_id and org_id != slot.org_uuid:
+        got = status.get("orgName") or org_id
+        return f"the browser approved for {got}, not {slot.org_name or slot.org_uuid}"
+    return None
+
+
+def _remove_profile(profile: Path) -> None:
+    if sys.platform == "darwin":
+        subprocess.run(
+            ["security", "delete-generic-password", "-s", keychain_service_name(str(profile))],
+            capture_output=True, check=False,
+        )
+    shutil.rmtree(profile.parent, ignore_errors=True)
+
+
+def renew_slot(
+    switcher,
+    slot: Slot,
+    *,
+    browser: str = "manual",
+    allow_switch: bool = False,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    say=print,
+    claude_bin: str | None = None,
+) -> Outcome:
+    """Make a fresh sign-in for one slot and store it in place."""
+    claude_bin = claude_bin or shutil.which("claude") or "claude"
+    work = Path(tempfile.mkdtemp(prefix="cswap-renew-"))
+    profile = work / "profile"
+    shim_dir = work / "shim"
+    link_file = work / "link.txt"
+    profile.mkdir(mode=0o700)
+    shim_dir.mkdir(mode=0o700)
+    for name in ("open", "xdg-open"):
+        shim = shim_dir / name
+        shim.write_text(_SHIM, encoding="utf-8")
+        shim.chmod(0o700)
+
+    env = _clean_env()
+    env["CLAUDE_CONFIG_DIR"] = str(profile)
+    login_env = dict(env)
+    login_env["PATH"] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+    login_env["CSWAP_RENEW_LINK_FILE"] = str(link_file)
+
+    login = None
+    driver = None
+    try:
+        with open(work / "login.log", "wb") as log:
+            # stdin stays an open pipe: at EOF the login gives up on its
+            # "paste code here" prompt and exits before the browser answers.
+            login = subprocess.Popen(
+                [claude_bin, "auth", "login", "--claudeai", "--email", slot.email],
+                env=login_env, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+            )
+        deadline = time.time() + timeout_s
+        link = None
+        link_deadline = time.time() + LINK_WAIT_S
+        while time.time() < link_deadline and login.poll() is None:
+            link = _read_link(link_file)
+            if link:
+                break
+            time.sleep(0.5)
+        if not link:
+            return Outcome(slot, False, "claude auth login did not produce an approval link")
+
+        argv = _browser_argv(browser, slot, link, claude_bin, allow_switch)
+        if argv is None:
+            say(f"Approve this link in a browser signed in to claude.ai as {slot.email}:")
+            say(f"  {link}")
+            say(f"Organization to pick: {_org_label(slot)}")
+        else:
+            driver_env = _clean_env()
+            driver_env.update({
+                "CSWAP_RENEW_URL": link,
+                "CSWAP_RENEW_EMAIL": slot.email,
+                "CSWAP_RENEW_ORG": slot.org_name,
+                "CSWAP_RENEW_SLOT": slot.num,
+            })
+            with open(work / "browser.log", "wb") as blog:
+                driver = subprocess.Popen(
+                    argv, env=driver_env, stdin=subprocess.DEVNULL,
+                    stdout=blog, stderr=subprocess.STDOUT,
+                )
+
+        driver_done_at = None
+        while time.time() < deadline and login.poll() is None:
+            if driver is not None and driver.poll() is not None:
+                # The browser step ended; give the login a moment to catch the
+                # callback, then stop waiting on a link nobody will approve.
+                driver_done_at = driver_done_at or time.time()
+                if time.time() - driver_done_at > 20:
+                    break
+            time.sleep(1)
+
+        status = _auth_status(claude_bin, env)
+        problem = identity_problem(slot, status)
+        if problem:
+            note = _driver_result(work / "browser.log")
+            if driver is not None:
+                _keep_log(switcher, work / "browser.log", f"slot-{slot.num}")
+            return Outcome(slot, False, problem + (f" ({note})" if note else ""))
+
+        add = subprocess.run(
+            [sys.executable, "-m", "claude_swap", "add"],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,
+        )
+        if add.returncode != 0:
+            tail = (add.stderr or add.stdout).strip().splitlines()[-1:] or [""]
+            return Outcome(slot, False, f"cswap add failed: {tail[0]}")
+
+        try:
+            new_end = login_end(switcher.read_account_credentials(slot.num, slot.email))
+        except Exception:
+            new_end = None
+        if slot.ends_at is not None and (new_end is None or new_end <= slot.ends_at):
+            return Outcome(slot, False, "the sign-in finished but the slot's end date did not move", new_end)
+        return Outcome(slot, True, "renewed", new_end)
+    finally:
+        for proc in (driver, login):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if proc is not None and proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        _remove_profile(profile)
+
+
+def _driver_result(log: Path) -> str:
+    """The browser step's last RESULT line, if it left one."""
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        if line.strip().startswith("RESULT:"):
+            return line.strip()[:200]
+    return ""
+
+
+def alert_worthy(switcher, failed: list[Outcome], days: float, now: float) -> list[Outcome]:
+    """Failures worth interrupting someone for: the login ends within ``days``
+    and nobody was told about this slot in the last 20 hours."""
+    state_file = Path(switcher.backup_dir) / "renew-alerts.json"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    picked = []
+    for outcome in failed:
+        ends = outcome.slot.ends_at
+        if ends is None or ends - now > days * DAY_S:
+            continue
+        last = state.get(outcome.slot.num)
+        if isinstance(last, (int, float)) and now - last < ALERT_EVERY_S:
+            continue
+        picked.append(outcome)
+        state[outcome.slot.num] = now
+    if picked:
+        try:
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass
+    return picked
+
+
+def _run_lock(switcher):
+    """Hold the renew lock, or None when another renew holds it."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: no advisory lock, run unlocked
+        return True
+    handle = open(Path(switcher.backup_dir) / "renew.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+# -- command -------------------------------------------------------------------
+
+
+def _find(all_slots: list[Slot], switcher, identifier: str) -> Slot | None:
+    num = switcher._resolve_account_identifier(identifier)
+    for slot in all_slots:
+        if slot.num == str(num):
+            return slot
+    return None
+
+
+def main(argv: list[str], prog: str = "cswap") -> int:
+    parser = argparse.ArgumentParser(
+        prog=f"{prog} renew",
+        description=(
+            "Show when each login ends, or sign a slot in again before it does. "
+            "With no arguments, lists the end dates."
+        ),
+    )
+    parser.add_argument("account", nargs="?", help="Slot number, email or alias to renew now")
+    parser.add_argument(
+        "--due", nargs="?", type=float, const=DEFAULT_DUE_DAYS, default=None, metavar="DAYS",
+        help=f"Renew every slot whose login ends within DAYS (default {DEFAULT_DUE_DAYS:g})",
+    )
+    parser.add_argument(
+        "--browser", default=os.environ.get("CSWAP_RENEW_BROWSER", "manual"), metavar="HOW",
+        help=(
+            "How the link gets approved: 'manual' prints it and waits (default), "
+            "'claude' has a headless Claude approve it with the pinned Chrome tools, "
+            "anything else is run as a command with CSWAP_RENEW_URL, CSWAP_RENEW_EMAIL, "
+            "CSWAP_RENEW_ORG and CSWAP_RENEW_SLOT set. Default: $CSWAP_RENEW_BROWSER"
+        ),
+    )
+    parser.add_argument(
+        "--allow-switch", action="store_true",
+        help=(
+            "With --browser claude: when the browser is signed in to claude.ai as another "
+            "account, sign it in as the slot's account with an emailed link (read from "
+            "Gmail in that browser) and switch back afterwards"
+        ),
+    )
+    parser.add_argument(
+        "--home", default=os.environ.get("CSWAP_RENEW_HOME"), metavar="EMAIL",
+        help=(
+            "With --allow-switch: after the renewals, sign the browser's claude.ai back in "
+            "as EMAIL. Default: $CSWAP_RENEW_HOME"
+        ),
+    )
+    parser.add_argument(
+        "--include-active", action="store_true",
+        help=(
+            "Also renew the active login. Skipped by default: the live session still holds "
+            "the old sign-in and the next switch stores that one back over the new one"
+        ),
+    )
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, metavar="SECONDS",
+                        help="Give up on one slot after this long (default 600)")
+    parser.add_argument("--on-fail", metavar="CMD",
+                        help="Run CMD with one summary line appended when a renewal fails")
+    parser.add_argument("--on-fail-days", type=float, default=2.0, metavar="DAYS",
+                        help="Only run --on-fail for a login that ends within DAYS (default 2), "
+                             "at most once per slot in 20 hours")
+    parser.add_argument("--dry-run", action="store_true", help="Say what would be renewed, change nothing")
+    parser.add_argument("--json", action="store_true", help="Machine-readable output")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    from claude_swap.switcher import ClaudeAccountSwitcher
+
+    switcher = ClaudeAccountSwitcher(debug=args.debug)
+    now = time.time()
+    all_slots = slots(switcher)
+
+    if args.account is None and args.due is None:
+        if args.json:
+            print(json.dumps({"accounts": [
+                {"number": s.num, "email": s.email, "organizationName": s.org_name,
+                 "loginEndsAt": _iso(s.ends_at),
+                 "daysLeft": None if s.ends_at is None else round((s.ends_at - now) / DAY_S, 2)}
+                for s in all_slots
+            ]}, indent=2))
+        else:
+            for s in sorted(all_slots, key=lambda s: (s.ends_at is None, s.ends_at or 0)):
+                print(f"  {s.label}: {describe_end(s.ends_at, now)}")
+        return 0
+
+    if args.account is not None:
+        slot = _find(all_slots, switcher, args.account)
+        if slot is None:
+            print(f"No managed account matches {args.account!r}", file=sys.stderr)
+            return 2
+        targets = [slot]
+    else:
+        targets = due(all_slots, args.due, now)
+
+    say = (lambda *_a, **_k: None) if args.json else (lambda *a, **k: print(*a, flush=True, **k))
+    if args.due is not None:
+        say(time.strftime("%Y-%m-%d %H:%M renew --due ") + f"{args.due:g}")
+    if not targets:
+        if args.json:
+            print(json.dumps({"renewed": [], "failed": []}))
+        else:
+            print(f"No login ends within {args.due:g} days.")
+        return 0
+
+    lock = None if args.dry_run else _run_lock(switcher)
+    if lock is None and not args.dry_run:
+        print("Another cswap renew is running; nothing done.", file=sys.stderr)
+        return 0
+
+    try:
+        sequence = switcher._get_sequence_data_migrated() or {}
+        active_num = str(sequence.get("activeAccountNumber") or "")
+    except Exception:
+        active_num = ""
+
+    outcomes: list[Outcome] = []
+    for slot in targets:
+        say(f"{slot.label}: sign-in {describe_end(slot.ends_at, now)}")
+        if args.dry_run:
+            say("  would renew")
+            continue
+        if slot.num == active_num and not args.include_active:
+            outcomes.append(Outcome(
+                slot, False, "it is the active login; it renews once another login is active",
+            ))
+            say("  skipped: it is the active login (renews once another login is active)")
+            continue
+        outcome = renew_slot(
+            switcher, slot, browser=args.browser, allow_switch=args.allow_switch,
+            timeout_s=args.timeout, say=say,
+        )
+        outcomes.append(outcome)
+        if outcome.ok:
+            say(f"  renewed: now {describe_end(outcome.ends_at, time.time())}")
+        else:
+            say(f"  not renewed: {outcome.detail}")
+
+    if outcomes and args.browser == "claude" and args.allow_switch and args.home:
+        result = restore_home(switcher, args.home)
+        say(f"browser back on {args.home}: {result or 'no result reported'}")
+
+    failed = [o for o in outcomes if not o.ok]
+    if args.json:
+        print(json.dumps({
+            "renewed": [o.to_json() for o in outcomes if o.ok],
+            "failed": [o.to_json() for o in failed],
+        }, indent=2))
+    loud = alert_worthy(switcher, failed, args.on_fail_days, now) if args.on_fail else []
+    if loud:
+        parts = [
+            f"{o.slot.email}{' [' + o.slot.org_name + ']' if o.slot.org_name else ''} "
+            f"({describe_end(o.slot.ends_at, now)}): {o.detail}"
+            for o in loud
+        ]
+        message = "cswap renew could not renew: " + "; ".join(parts)
+        try:
+            subprocess.run([*shlex.split(args.on_fail), message], timeout=120, check=False)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"--on-fail command failed: {e}", file=sys.stderr)
+    return 1 if failed else 0

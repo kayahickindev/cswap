@@ -1,0 +1,106 @@
+"""cswap renew: end dates, the due window, and the identity gate."""
+
+from __future__ import annotations
+
+import json
+import time
+
+from claude_swap import renew
+from claude_swap.renew import Slot
+
+
+def _creds(expires_ms):
+    return json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r",
+                                         "refreshTokenExpiresAt": expires_ms}})
+
+
+def test_login_end_reads_milliseconds():
+    assert renew.login_end(_creds(1_800_000_000_000)) == 1_800_000_000.0
+
+
+def test_login_end_none_without_an_end_date():
+    assert renew.login_end(None) is None
+    assert renew.login_end("") is None
+    assert renew.login_end("not json") is None
+    assert renew.login_end(json.dumps({"claudeAiOauth": {"accessToken": "a"}})) is None
+    assert renew.login_end(_creds(0)) is None
+    assert renew.login_end(_creds(True)) is None
+
+
+def test_due_takes_slots_inside_the_window_and_ended_ones():
+    now = 1_000_000.0
+    far = Slot("1", "a@x.test", "", "", now + 9 * renew.DAY_S)
+    near = Slot("2", "b@x.test", "", "", now + 3 * renew.DAY_S)
+    ended = Slot("3", "c@x.test", "", "", now - 60)
+    unknown = Slot("4", "d@x.test", "", "", None)
+    assert renew.due([far, near, ended, unknown], 5, now) == [near, ended]
+
+
+def test_describe_end_spans():
+    now = time.mktime((2026, 12, 5, 12, 0, 0, 0, 0, -1))
+    assert "(in 6d)" in renew.describe_end(now + 6.5 * renew.DAY_S, now)
+    assert "(in 11h)" in renew.describe_end(now + 11.5 * 3600, now)
+    assert "(in 30m)" in renew.describe_end(now + 30 * 60, now)
+    assert renew.describe_end(now - 5, now).startswith("ended ")
+    assert renew.describe_end(None, now) == "no end date on record"
+
+
+def test_identity_gate_refuses_another_account_or_org():
+    slot = Slot("2", "Me@x.test", "Team", "org-1", None)
+    ok = {"loggedIn": True, "email": "me@x.test", "orgId": "org-1"}
+    assert renew.identity_problem(slot, ok) is None
+    assert "did not complete" in renew.identity_problem(slot, {})
+    assert "not Me@x.test" in renew.identity_problem(slot, {**ok, "email": "other@x.test"})
+    assert "not Team" in renew.identity_problem(slot, {**ok, "orgId": "org-2", "orgName": "Personal"})
+
+
+def test_org_label_names_the_personal_org():
+    personal = Slot("1", "me@x.test", "me@x.test's Organization", "o", None)
+    team = Slot("2", "me@x.test", "Team", "o2", None)
+    assert renew._org_label(personal).startswith("Personal")
+    assert renew._org_label(team) == "Team"
+
+
+def test_claude_prompt_stops_on_another_account_unless_switching_is_allowed():
+    slot = Slot("2", "me@x.test", "Team", "o2", None)
+    stop = renew.claude_prompt(slot, "https://example.test/a", allow_switch=False)
+    switch = renew.claude_prompt(slot, "https://example.test/a", allow_switch=True)
+    assert "do not continue" in stop and "Switch account" not in stop
+    assert "Switch account" in switch and "secure%20link%20to%20Claude" in switch
+    assert "never type a password" in stop
+
+
+def test_browser_argv_modes(monkeypatch):
+    slot = Slot("2", "me@x.test", "Team", "o2", None)
+    monkeypatch.delenv("CSWAP_RENEW_CLAUDE_ARGS", raising=False)
+    monkeypatch.delenv("CSWAP_CHROME_NAME", raising=False)
+    assert renew._browser_argv("manual", slot, "u", "claude", False) is None
+    argv = renew._browser_argv("claude", slot, "u", "/bin/claude", False)
+    assert argv[:2] == ["/bin/claude", "-p"] and "mcp__chrome" in argv
+    assert renew._browser_argv("my-driver --x", slot, "u", "claude", False) == ["my-driver", "--x"]
+
+
+class _FakeSwitcher:
+    def __init__(self, backup_dir):
+        self.backup_dir = backup_dir
+
+
+def test_alerts_only_for_logins_ending_soon_and_not_twice_a_day(tmp_path):
+    now = 2_000_000.0
+    sw = _FakeSwitcher(tmp_path)
+    soon = renew.Outcome(Slot("1", "a@x.test", "", "", now + renew.DAY_S), False, "x")
+    later = renew.Outcome(Slot("2", "b@x.test", "", "", now + 4 * renew.DAY_S), False, "x")
+    assert renew.alert_worthy(sw, [soon, later], 2, now) == [soon]
+    assert renew.alert_worthy(sw, [soon, later], 2, now + 3600) == []
+    assert renew.alert_worthy(sw, [soon], 2, now + 21 * 3600) == [soon]
+
+
+def test_run_lock_is_exclusive(tmp_path):
+    sw = _FakeSwitcher(tmp_path)
+    first = renew._run_lock(sw)
+    assert first is not None
+    assert renew._run_lock(sw) is None
+    first.close()
+    again = renew._run_lock(sw)
+    assert again is not None
+    again.close()
