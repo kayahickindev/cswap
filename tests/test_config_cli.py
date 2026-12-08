@@ -53,10 +53,12 @@ class TestConfigList:
             "autoswitch.weeklyThreshold",
             "autoswitch.drainFirst",
             "autoswitch.resumeStalled",
+            "autoswitch.stallAlertSessions",
+            "autoswitch.stallAlertCommand",
             "ui.theme",
         ):
             assert key in out
-        assert out.count("(default)") == 14
+        assert out.count("(default)") == 16
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -83,7 +85,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 14
+        assert len(by_key) == 16
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
         assert by_key["autoswitch.includeApiKeyAccounts"]["value"] is False
@@ -260,7 +262,7 @@ class TestConfigMisc:
         class FakeEngine:
             def __init__(self, switcher, settings, on_event, *, dry_run=False,
                          state_path=None, clock=None, limit_hits=None,
-                         resumer=None):
+                         resumer=None, session_stops=None, alert=None):
                 captured["settings"] = settings
 
             def tick(self):

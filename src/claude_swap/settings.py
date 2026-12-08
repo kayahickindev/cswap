@@ -83,6 +83,13 @@ class AutoSwitchSettings:
     # weekly-only account hands back to a seat with 5h room) and a closing
     # week still takes over; at the line the hand-off still picks by reset.
     drain_first: bool = False
+    # For a few minutes after the login changes, count the sessions that
+    # recorded a login-related refusal. This many sharing one refusal logs a
+    # ``stall`` event and runs ``stall_alert_command``. 0 turns it off.
+    stall_alert_sessions: int = 3
+    # Command run with the alert text as its last argument (for example a
+    # script that texts you). None only logs.
+    stall_alert_command: str | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +188,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "resumeStalled", "resume_stalled", "bool",
             help="After a switch, tell Herdr sessions stopped on a usage limit to continue",
+        ),
+        SettingSpec(
+            "autoswitch", "stallAlertSessions", "stall_alert_sessions", "int", 0, 1000,
+            help="Sessions stopped by a login change before it is reported (0 = off)",
+        ),
+        SettingSpec(
+            "autoswitch", "stallAlertCommand", "stall_alert_command", "string",
+            help="Command run with the alert text when a login change stops sessions",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),

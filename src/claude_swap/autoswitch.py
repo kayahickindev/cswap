@@ -34,6 +34,8 @@ import json
 import logging
 import math
 import random
+import shlex
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -49,7 +51,12 @@ from claude_swap.json_output import (
     USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
 )
-from claude_swap.limit_signal import LimitHit, recent_limit_hits
+from claude_swap.limit_signal import (
+    LimitHit,
+    SessionStop,
+    recent_limit_hits,
+    recent_session_stops,
+)
 from claude_swap.locking import FileLock
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
@@ -97,7 +104,46 @@ def session_hooks(
         herdr = find_herdr()
         if herdr:
             resumer = StalledSessionResumer(herdr)
-    return {"limit_hits": recent_limit_hits, "resumer": resumer}
+    return {
+        "limit_hits": recent_limit_hits,
+        "resumer": resumer,
+        "session_stops": (
+            recent_session_stops if settings.stall_alert_sessions > 0 else None
+        ),
+        "alert": (
+            command_alert(settings.stall_alert_command)
+            if settings.stall_alert_command and not dry_run
+            else None
+        ),
+    }
+
+
+def command_alert(command: str) -> Callable[[str], None]:
+    """An alert hook that runs ``command`` with the message as its last
+    argument, off the tick thread so a slow command never delays a switch."""
+    argv = shlex.split(command)
+    if argv:
+        argv[0] = str(Path(argv[0]).expanduser())
+
+    def run(message: str) -> None:
+        try:
+            subprocess.run(
+                [*argv, message],
+                timeout=ALERT_COMMAND_TIMEOUT_S,
+                check=False,
+                capture_output=True,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            _logger.warning("alert command failed: %r", e)
+
+    def alert(message: str) -> None:
+        if not argv:
+            return
+        threading.Thread(
+            target=run, args=(message,), name="cswap-alert", daemon=True
+        ).start()
+
+    return alert
 
 
 def run_manual_switch(
@@ -262,6 +308,20 @@ BURN_MARGIN_MAX_PCT = int(poll_policy.ESCALATION_MARGIN_PCT)
 # the previous login: Claude Code keeps it until its Keychain cache expires
 # (BURN_PICKUP_TAIL_S), and a request already in flight lands later still.
 LIMIT_HIT_SWITCH_GRACE_S = 90.0
+
+# How long after a login change the engine watches for sessions the change
+# itself stopped. Measured 12-08: sessions with a request in flight were
+# refused within two minutes of each switch.
+STALL_WATCH_S = 900.0
+
+# One alert per kind of stop in this long. The log still gets a ``stall``
+# event for every login change that stops sessions.
+STALL_REALERT_S = 6 * 3600.0
+
+ALERT_COMMAND_TIMEOUT_S = 60.0
+
+# Texting services cap a message; the count and the cause fit well inside.
+ALERT_MAX_CHARS = 190
 
 
 def _same_window(prior_reset: float | None, reset: float | None) -> bool:
@@ -644,6 +704,33 @@ class ResumeEvent(AutoSwitchEvent):
 
 
 @dataclass(frozen=True)
+class StallEvent(AutoSwitchEvent):
+    """A login change stopped several sessions with the same refusal."""
+
+    kind: ClassVar[str] = "stall"
+    sessions: int
+    error: str
+    message: str
+    since: str
+    alerted: bool = False
+
+    def _fields(self) -> dict:
+        return {
+            "sessions": self.sessions,
+            "error": self.error,
+            "message": self.message,
+            "since": self.since,
+            "alerted": self.alerted,
+        }
+
+    def human(self) -> str:
+        return (
+            f"{self.sessions} sessions stopped after the account change "
+            f"({self.error}): {self.message}"
+        )
+
+
+@dataclass(frozen=True)
 class ConfigWarningEvent(AutoSwitchEvent):
     """A configuration value is syntactically fine but provably inert (e.g.
     an ``autoswitch.model`` name no account reports). Not an error: the
@@ -1023,9 +1110,16 @@ class AutoSwitchEngine:
         clock: Callable[[], float] = time.time,
         limit_hits: Callable[[float, float], list[LimitHit]] | None = None,
         resumer: StalledSessionResumer | None = None,
+        session_stops: Callable[[float, float], list[SessionStop]] | None = None,
+        alert: Callable[[str], None] | None = None,
     ):
         self.switcher = switcher
         self.settings = settings
+        # Login-related refusals sessions recorded since a given time
+        # (``limit_signal.recent_session_stops``); None watches nothing.
+        self._session_stops = session_stops
+        # Tells the user that a login change stopped sessions; None only logs.
+        self._alert = alert
         # Refusals Claude Code sessions recorded since a given time
         # (``limit_signal.recent_limit_hits``); None reads none.
         self._limit_hits = limit_hits
@@ -1526,6 +1620,85 @@ class AutoSwitchEngine:
                 return hit
         return None
 
+    def _watch_for_stopped_sessions(self, state: dict) -> None:
+        """Report a login change that stopped sessions.
+
+        For ``STALL_WATCH_S`` after the login last changed, count the
+        sessions that recorded a login-related refusal since. Once
+        ``stall_alert_sessions`` of them share one kind of refusal, log a
+        ``stall`` event and run the alert, once per login change; the alert
+        itself repeats for the same kind only after ``STALL_REALERT_S``.
+        """
+        needed = self.settings.stall_alert_sessions
+        if self._session_stops is None or needed <= 0:
+            return
+        now = self.clock()
+        marker = state.get("manualOverride")
+        changes = [
+            changed_at
+            for changed_at in (
+                state.get("lastSwitchAt"),
+                marker.get("selectedAt") if isinstance(marker, dict) else None,
+            )
+            if isinstance(changed_at, (int, float))
+        ]
+        if not changes:
+            return
+        since = max(changes)
+        if not 0 <= now - since <= STALL_WATCH_S:
+            return
+        last = state.get("stallAlert")
+        last = last if isinstance(last, dict) else {}
+        if last.get("since") == since:
+            return
+        try:
+            stops = self._session_stops(since, now)
+        except Exception as e:  # a transcript read must never break a tick
+            _logger.debug("stopped-session scan failed: %r", e)
+            return
+        sessions: dict[str, set[str]] = {}
+        for stop in stops:
+            sessions.setdefault(stop.kind, set()).add(stop.session)
+        if not sessions:
+            return
+        kind = max(sessions, key=lambda k: len(sessions[k]))
+        count = len(sessions[kind])
+        if count < needed:
+            return
+        text = next(s.text for s in stops if s.kind == kind)
+        alerted_at = last.get("alertedAt")
+        alert_due = not (
+            last.get("kind") == kind
+            and isinstance(alerted_at, (int, float))
+            and now - alerted_at < STALL_REALERT_S
+        )
+        alerted = self._alert is not None and alert_due and not self.dry_run
+        if alerted:
+            self._alert(
+                f"cswap: {count} Claude Code sessions stopped after the "
+                f"account switch: {text}"[:ALERT_MAX_CHARS]
+            )
+        self._emit(
+            StallEvent(
+                sessions=count,
+                error=kind,
+                message=text,
+                since=_iso_from_ts(since),
+                alerted=alerted,
+            )
+        )
+        if self.dry_run:
+            return
+
+        def record(latest: dict) -> None:
+            latest["stallAlert"] = {
+                "since": since,
+                "kind": kind,
+                "alertedAt": now if alerted else alerted_at,
+            }
+
+        self._mutate_state(record)
+
     def _resume_stalled_sessions(self) -> None:
         if self._resumer is None or self.dry_run:
             return
@@ -1720,6 +1893,7 @@ class AutoSwitchEngine:
         self._idle_hold_slow = False
         settings = self.settings
         state = self._read_state()
+        self._watch_for_stopped_sessions(state)
         initial_marker = state.get("manualOverride")
         manual_override_seen = (
             (initial_marker.get("account"), initial_marker.get("selectedAt"))

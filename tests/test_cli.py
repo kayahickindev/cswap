@@ -1060,7 +1060,7 @@ class TestAutoCommand:
 
         def __init__(self, switcher, settings, on_event, *, dry_run=False,
                      state_path=None, clock=None, limit_hits=None,
-                     resumer=None):
+                     resumer=None, session_stops=None, alert=None):
             self.switcher = switcher
             self.settings = settings
             self.on_event = on_event

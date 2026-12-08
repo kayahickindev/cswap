@@ -132,3 +132,79 @@ def test_a_cut_first_line_in_the_tail_is_dropped(tmp_path, monkeypatch):
 
 def test_missing_root_reads_nothing(tmp_path):
     assert limit_signal.recent_limit_hits(NOW - 300, NOW, root=tmp_path / "none") == []
+
+
+def _login_refusal(at: float) -> dict:
+    """The stop Claude Code 2.1.339 records when the login changed under a
+    session (shape copied from a live one, 12-08)."""
+    return {
+        "type": "assistant",
+        "timestamp": _iso(at),
+        "isApiErrorMessage": True,
+        "message": {
+            "model": "<synthetic>",
+            "role": "assistant",
+            "content": [{
+                "type": "text",
+                "text": "This session belongs to another account, so nothing "
+                        "was sent. Send a message to choose which account to "
+                        "use.",
+            }],
+        },
+        "apiError": "stored_login_refused",
+        "error": "invalid_request",
+    }
+
+
+def test_reads_a_login_refusal_as_a_stop(tmp_path):
+    path = _write(tmp_path / "proj" / "s1.jsonl", [_login_refusal(NOW - 30)])
+    stops = limit_signal.recent_session_stops(NOW - 300, NOW, root=tmp_path)
+    assert len(stops) == 1
+    stop = stops[0]
+    assert stop.at == NOW - 30
+    assert stop.kind == "stored_login_refused"
+    assert stop.text.startswith("This session belongs to another account")
+    assert stop.session == str(path.with_suffix(""))
+
+
+def test_limits_and_server_errors_are_not_stops(tmp_path):
+    limit = _refusal(NOW - 20)
+    limit["error"] = "rate_limit"
+    model_limit = _login_refusal(NOW - 20)
+    model_limit.update(apiError="model_requires_usage_credits", error="rate_limit")
+    network = _login_refusal(NOW - 20)
+    network.update(apiError="connection_failed", error="server_error")
+    unnamed_server = _login_refusal(NOW - 20)
+    unnamed_server.pop("apiError")
+    unnamed_server["error"] = "server_error"
+    _write(tmp_path / "proj" / "s1.jsonl", [limit, model_limit, network, unnamed_server])
+    assert limit_signal.recent_session_stops(NOW - 300, NOW, root=tmp_path) == []
+
+
+def test_a_stop_without_a_named_cause_uses_its_error_class(tmp_path):
+    record = _login_refusal(NOW - 20)
+    record.pop("apiError")
+    record["error"] = "authentication_failed"
+    _write(tmp_path / "proj" / "s1.jsonl", [record])
+    stops = limit_signal.recent_session_stops(NOW - 300, NOW, root=tmp_path)
+    assert [s.kind for s in stops] == ["authentication_failed"]
+
+
+def test_stops_before_the_login_change_are_left_out(tmp_path):
+    _write(tmp_path / "proj" / "s1.jsonl", [
+        _login_refusal(NOW - 400),
+        _login_refusal(NOW - 30),
+    ])
+    stops = limit_signal.recent_session_stops(NOW - 300, NOW, root=tmp_path)
+    assert [s.at for s in stops] == [NOW - 30]
+
+
+def test_a_subagent_stop_counts_as_its_parent_session(tmp_path):
+    parent = _write(tmp_path / "proj" / "s1.jsonl", [_login_refusal(NOW - 30)])
+    _write(
+        tmp_path / "proj" / "s1" / "subagents" / "agent-a1.jsonl",
+        [_login_refusal(NOW - 25)],
+    )
+    stops = limit_signal.recent_session_stops(NOW - 300, NOW, root=tmp_path)
+    assert len(stops) == 2
+    assert {s.session for s in stops} == {str(parent.with_suffix(""))}

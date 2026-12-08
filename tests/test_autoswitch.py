@@ -24,6 +24,7 @@ from claude_swap.autoswitch import (
     ConfigWarningEvent,
     ErrorEvent,
     LimitHitEvent,
+    StallEvent,
     NoSwitchEvent,
     PollEvent,
     QuarantineEvent,
@@ -39,7 +40,7 @@ from claude_swap.json_output import (
     USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
 )
-from claude_swap.limit_signal import LimitHit
+from claude_swap.limit_signal import LimitHit, SessionStop
 from claude_swap.usage_store import FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings
@@ -8379,3 +8380,212 @@ class TestSessionHooks:
         hooks = autoswitch.session_hooks(on, dry_run=False)
         assert hooks["resumer"] is None
         assert hooks["limit_hits"] is not None
+
+
+class TestStoppedSessionWatch:
+    """12-08: Claude Code 2.1.339 refused to send from sessions whose login
+    had changed. Each switch stopped 2 to 18 sessions, 84 stops in 20 hours,
+    and nothing reported it."""
+
+    TEXT = "This session belongs to another account, so nothing was sent."
+
+    def _harness(self, temp_home, stops, *, alerts=None, dry_run=False, **settings):
+        h = EngineHarness(temp_home, threshold=99.0, **settings)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        h.engine = h._make_engine(
+            session_stops=lambda since, now: [x for x in stops if x.at >= since],
+            alert=None if alerts is None else alerts.append,
+            dry_run=dry_run,
+        )
+        return h
+
+    def _usage(self):
+        reset = _iso_at(1_000_000.0 + 3 * 3600)
+        return {"1": _usage(10, reset), "2": _usage(10, reset)}
+
+    def _switched(self, h, ago=60.0):
+        h.engine._mutate_state(
+            lambda s: s.update(lastSwitchAt=h.clock() - ago, lastSeenActive="1")
+        )
+
+    def _stop(self, h, session, *, ago=20.0, kind="stored_login_refused"):
+        return SessionStop(
+            at=h.clock() - ago,
+            kind=kind,
+            text=self.TEXT,
+            path=f"/p/proj/{session}.jsonl",
+        )
+
+    def _stalls(self, h):
+        return [e for e in h.events if isinstance(e, StallEvent)]
+
+    def test_three_sessions_stopped_after_a_switch_alert_once(self, temp_home):
+        stops: list = []
+        alerts: list = []
+        h = self._harness(temp_home, stops, alerts=alerts)
+        self._switched(h)
+        stops.extend(self._stop(h, name) for name in ("s1", "s2", "s3"))
+        h.tick_with_usage(self._usage())
+        (stall,) = self._stalls(h)
+        assert stall.sessions == 3
+        assert stall.error == "stored_login_refused"
+        assert stall.alerted is True
+        assert stall.to_json()["event"] == "stall"
+        assert len(alerts) == 1
+        assert alerts[0].startswith("cswap: 3 Claude Code sessions stopped")
+        assert self.TEXT[:40] in alerts[0]
+        assert len(alerts[0]) <= 190
+        # The same login change is reported once, however long it is watched.
+        stops.append(self._stop(h, "s4"))
+        h.tick_with_usage(self._usage())
+        assert len(self._stalls(h)) == 1
+        assert len(alerts) == 1
+
+    def test_fewer_sessions_than_the_setting_stay_quiet(self, temp_home):
+        stops: list = []
+        alerts: list = []
+        h = self._harness(temp_home, stops, alerts=alerts)
+        self._switched(h)
+        stops.extend(self._stop(h, name) for name in ("s1", "s2"))
+        # One session refused twice, and its subagent, is still one session.
+        stops.append(self._stop(h, "s1", ago=10.0))
+        stops.append(SessionStop(
+            at=h.clock() - 5, kind="stored_login_refused", text=self.TEXT,
+            path="/p/proj/s1/subagents/agent-a.jsonl",
+        ))
+        h.tick_with_usage(self._usage())
+        assert self._stalls(h) == []
+        assert alerts == []
+
+    def test_different_causes_are_not_added_together(self, temp_home):
+        stops: list = []
+        alerts: list = []
+        h = self._harness(temp_home, stops, alerts=alerts)
+        self._switched(h)
+        stops.append(self._stop(h, "s1"))
+        stops.append(self._stop(h, "s2"))
+        stops.append(self._stop(h, "s3", kind="authentication_failed"))
+        h.tick_with_usage(self._usage())
+        assert self._stalls(h) == []
+
+    def test_nothing_is_read_once_the_watch_window_has_passed(self, temp_home):
+        reads: list = []
+        h = self._harness(temp_home, [])
+        h.engine = h._make_engine(
+            session_stops=lambda since, now: reads.append(since) or [],
+        )
+        self._switched(h, ago=901.0)
+        h.tick_with_usage(self._usage())
+        assert reads == []
+        self._switched(h, ago=60.0)
+        h.tick_with_usage(self._usage())
+        assert len(reads) == 1
+
+    def test_a_manual_login_change_is_watched_too(self, temp_home):
+        stops: list = []
+        alerts: list = []
+        h = self._harness(temp_home, stops, alerts=alerts)
+        h.engine._mutate_state(lambda s: s.update(
+            lastSeenActive="1",
+            manualOverride={"account": "1", "selectedAt": h.clock() - 60},
+        ))
+        stops.extend(self._stop(h, name) for name in ("s1", "s2", "s3"))
+        h.tick_with_usage(self._usage())
+        assert len(self._stalls(h)) == 1
+        assert len(alerts) == 1
+
+    def test_the_next_switch_logs_again_but_alerts_once_in_six_hours(self, temp_home):
+        stops: list = []
+        alerts: list = []
+        h = self._harness(temp_home, stops, alerts=alerts)
+        self._switched(h)
+        stops.extend(self._stop(h, name) for name in ("s1", "s2", "s3"))
+        h.tick_with_usage(self._usage())
+        assert len(alerts) == 1
+        # An hour later the login changes again and stops three more.
+        h.clock.advance(3600)
+        self._switched(h)
+        stops.extend(self._stop(h, name) for name in ("s5", "s6", "s7"))
+        h.tick_with_usage(self._usage())
+        stalls = self._stalls(h)
+        assert len(stalls) == 2
+        assert stalls[1].alerted is False
+        assert len(alerts) == 1
+        # Past the quiet period the alert goes out again.
+        h.clock.advance(6 * 3600)
+        self._switched(h)
+        stops.extend(self._stop(h, name) for name in ("s8", "s9", "s10"))
+        h.tick_with_usage(self._usage())
+        assert len(alerts) == 2
+
+    def test_zero_turns_the_watch_off(self, temp_home):
+        stops: list = []
+        alerts: list = []
+        h = self._harness(temp_home, stops, alerts=alerts, stall_alert_sessions=0)
+        self._switched(h)
+        stops.extend(self._stop(h, name) for name in ("s1", "s2", "s3"))
+        h.tick_with_usage(self._usage())
+        assert self._stalls(h) == []
+        assert alerts == []
+
+    def test_dry_run_reports_without_alerting_or_writing(self, temp_home):
+        stops: list = []
+        alerts: list = []
+        h = self._harness(temp_home, stops, alerts=alerts)
+        self._switched(h)
+        h.engine = h._make_engine(
+            session_stops=lambda since, now: list(stops),
+            alert=alerts.append,
+            dry_run=True,
+        )
+        stops.extend(self._stop(h, name) for name in ("s1", "s2", "s3"))
+        h.tick_with_usage(self._usage())
+        (stall,) = self._stalls(h)
+        assert stall.alerted is False
+        assert alerts == []
+        assert "stallAlert" not in h.engine._read_state()
+
+    def test_a_failing_scan_never_breaks_the_tick(self, temp_home):
+        h = self._harness(temp_home, [])
+
+        def boom(since, now):
+            raise OSError("unreadable")
+
+        h.engine = h._make_engine(session_stops=boom)
+        self._switched(h)
+        assert h.tick_with_usage(self._usage()) is TickOutcome.NO_ACTION
+
+    def test_hooks_follow_the_settings(self, monkeypatch):
+        from claude_swap import autoswitch, limit_signal
+
+        monkeypatch.setattr(autoswitch, "find_herdr", lambda: None)
+        default = autoswitch.session_hooks(AutoSwitchSettings(), dry_run=False)
+        assert default["session_stops"] is limit_signal.recent_session_stops
+        assert default["alert"] is None
+        off = autoswitch.session_hooks(
+            AutoSwitchSettings(stall_alert_sessions=0), dry_run=False
+        )
+        assert off["session_stops"] is None
+        with_command = AutoSwitchSettings(stall_alert_command="notify --now")
+        assert autoswitch.session_hooks(with_command, dry_run=False)["alert"] is not None
+        assert autoswitch.session_hooks(with_command, dry_run=True)["alert"] is None
+
+    def test_the_alert_command_gets_the_message_as_its_last_argument(
+        self, monkeypatch, tmp_path
+    ):
+        from claude_swap import autoswitch
+
+        calls: list = []
+        done = threading.Event()
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            done.set()
+
+        monkeypatch.setattr(autoswitch.subprocess, "run", fake_run)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        autoswitch.command_alert("~/bin/notify --now")("3 sessions stopped")
+        assert done.wait(5)
+        assert calls == [[f"{tmp_path}/bin/notify", "--now", "3 sessions stopped"]]

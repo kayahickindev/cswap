@@ -11,6 +11,11 @@ assistant message carrying ``apiError: "usage_limit_reached"`` and the
 refusing window (``rateLimitType`` and ``resetsAt``). That is the first and
 exact evidence that the live account is out, so the engine reads it next to
 the usage poll.
+
+The same transcripts record every other refusal too. A refusal that is about
+the login itself (not a limit, not the network) and shows up in several
+sessions right after the login changed means the switch stopped the fleet:
+``recent_session_stops`` reads those for the engine's stall watch.
 """
 
 from __future__ import annotations
@@ -43,6 +48,18 @@ _MARKERS = ("usage_limit_reached", "isApiErrorMessage")
 # The visible text of a refusal, for transcripts without the structured field.
 _LIMIT_TEXT = re.compile(r"hit your [\w ]{0,40}limit", re.IGNORECASE)
 
+# How far back a stop still belongs to the login change being watched.
+STOP_LOOKBACK_S = 900.0
+
+_STOP_MARKERS = ("isApiErrorMessage",)
+
+# Refusal classes that say nothing about the login: limits are the switch
+# engine's own trigger and server errors are the network's.
+_NOT_LOGIN_ERRORS = frozenset({"rate_limit", "server_error"})
+
+# Enough of a refusal's text to recognise it in a log line or an alert.
+_STOP_TEXT_CHARS = 160
+
 
 @dataclass(frozen=True)
 class LimitHit:
@@ -52,6 +69,24 @@ class LimitHit:
     resets_at: float | None
     limit_type: str | None
     path: str
+
+
+@dataclass(frozen=True)
+class SessionStop:
+    """One refusal that is neither a usage limit nor a server error."""
+
+    at: float
+    kind: str
+    text: str
+    path: str
+
+    @property
+    def session(self) -> str:
+        """The session it stopped; a subagent counts as its parent session."""
+        path = Path(self.path)
+        if path.parent.name == "subagents":
+            return str(path.parent.parent)
+        return str(path.with_suffix(""))
 
 
 def projects_dir() -> Path:
@@ -69,6 +104,27 @@ def recent_limit_hits(
     for path in _recent_transcripts(root, since):
         hits.extend(_hits_in(path, since))
     return hits
+
+
+def recent_session_stops(
+    since: float, now: float, root: Path | None = None
+) -> list[SessionStop]:
+    """Every login-related refusal recorded at or after ``since``.
+
+    Measured 12-08: Claude Code 2.1.339 began refusing to send from a session
+    whose login had changed (``apiError: "stored_login_refused"``). Each
+    switch stopped 2 to 18 sessions within two minutes, 84 stops in 20 hours,
+    and nothing reported it.
+    """
+    root = projects_dir() if root is None else root
+    since = max(since, now - STOP_LOOKBACK_S)
+    stops: list[SessionStop] = []
+    for path in _recent_transcripts(root, since):
+        for line in _tail_lines(path, _STOP_MARKERS):
+            stop = _parse_stop(line, str(path))
+            if stop is not None and stop.at >= since:
+                stops.append(stop)
+    return stops
 
 
 def _recent_transcripts(root: Path, since: float) -> list[Path]:
@@ -94,7 +150,8 @@ def _recent_transcripts(root: Path, since: float) -> list[Path]:
     return found
 
 
-def _hits_in(path: Path, since: float) -> list[LimitHit]:
+def _tail_lines(path: Path, markers: tuple[str, ...]) -> list[str]:
+    """Lines in the tail of a transcript that carry any of ``markers``."""
     try:
         with path.open("rb") as fh:
             size = fh.seek(0, os.SEEK_END)
@@ -106,15 +163,42 @@ def _hits_in(path: Path, since: float) -> list[LimitHit]:
     lines = data.split(b"\n")
     if start > 0:
         lines = lines[1:]  # the first line is cut mid-record
-    hits: list[LimitHit] = []
+    found: list[str] = []
     for raw in lines:
         line = raw.decode("utf-8", errors="replace")
-        if not any(marker in line for marker in _MARKERS):
-            continue
+        if any(marker in line for marker in markers):
+            found.append(line)
+    return found
+
+
+def _hits_in(path: Path, since: float) -> list[LimitHit]:
+    hits: list[LimitHit] = []
+    for line in _tail_lines(path, _MARKERS):
         hit = _parse_hit(line, str(path))
         if hit is not None and hit.at >= since:
             hits.append(hit)
     return hits
+
+
+def _parse_stop(line: str, path: str) -> SessionStop | None:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or record.get("isApiErrorMessage") is not True:
+        return None
+    api_error = record.get("apiError")
+    error = record.get("error")
+    if api_error == "usage_limit_reached" or error in _NOT_LOGIN_ERRORS:
+        return None
+    kind = api_error if isinstance(api_error, str) and api_error else error
+    if not isinstance(kind, str) or not kind:
+        return None
+    at = _epoch(record.get("timestamp"))
+    if at is None:
+        return None
+    text = " ".join(_text(record).split())
+    return SessionStop(at=at, kind=kind, text=text[:_STOP_TEXT_CHARS], path=path)
 
 
 def _parse_hit(line: str, path: str) -> LimitHit | None:
