@@ -1,31 +1,38 @@
 # cswap
 
-A fork of [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol, kept in sync with it. It works with any mix of Pro, Max and Team accounts. Out of the box it behaves like claude-swap with these additions on; the `consume-first` and `tiered` strategies are opt-in.
+This fork of Onur Cetinkol’s [claude-swap](https://github.com/realiti4/claude-swap) supports Pro, Max and Team accounts in Claude Code and VS Code. Switch manually, run accounts in parallel or track them in the live dashboard.
 
-- **Switches when your sessions are refused, not when a lagging number says so.** The usage endpoint can read a few points short of the limit while Claude Code is already being refused. The auto-switch loop also reads the refusals Claude Code records in its own session logs and switches on the first one that belongs to the active account. See [Automatic switching](#automatic-switching).
-- **Stopped sessions pick back up.** A refused session waits for its own window to reset and never notices the switch. If you run Claude Code in [Herdr](https://herdr.dev), cswap tells every session stuck on "Usage limit reached" to continue after each switch. Without Herdr this does nothing.
-- **Spends the quota that expires first.** `--strategy consume-first` keeps you on the account whose weekly window resets soonest. When some accounts report a 5-hour window and others do not (Team seats and Max accounts since November 2026), the accounts with a 5-hour window go first while it has room, since that quota lapses every five hours; when every account reports one, or none does, it ranks by weekly reset alone. A weekly-only account's week is still spent before it resets: once the weeks ending by some reset need all the time left before it (at `weeklyBurnPctPerHour`, default 5 points per active hour), the week ending first takes over and keeps going until it is spent.
-- **Hands off before a fast-burning account runs out.** Near the limit, the switch point drops by the measured burn rate, so the switch lands before the account is spent.
-- **Model-aware switching and manual picks that stick.** The `tiered` strategy also watches a model's own weekly limit (for example `--model Fable`), and an account you pick by hand (`cswap switch`, or a `/login` in Claude Code) is held instead of being switched away on the next tick.
-- **`cswap codex`: the same rotation for the Codex CLI.** Each ChatGPT login lives in its own folder and `~/.codex/auth.json` points at the active one, so Codex's own token refreshes land in the right account. `cswap codex add` stores a login (`--adopt` takes the one Codex uses now), `cswap codex list` shows each login's 5-hour and weekly usage, and `cswap codex auto` switches new Codex sessions to the login with the most room before the active one runs out (`--install-service` keeps it running). `cswap codex home <dir>` picks which Codex home rotates (for example a Daybreak home shared by workspace seats); any other home linked to a login keeps it, pinned, and the rotation never takes it. A Codex session keeps the login it started with, so after a switch `cswap codex auto` restarts every Codex agent in Herdr on the rotating home into the same conversation (`codex resume`) once it is idle, at once with "continue" if it stopped on a usage limit, and restarts the home's app-server daemon with them when one is running; an orchestrator can call `cswap codex sync --agent NAME` before each task instead. Log in through `cswap codex add`, not `codex login`, which writes over the active stored login.
-- **`cswap chrome`: Chrome keeps working when your account changes.** The Claude in Chrome extension only connects to a session signed into the same claude.ai account, and Claude Code's built-in Chrome tools connect as the session's account, so a switch cuts Chrome off. `cswap chrome setup` runs Claude Code's Chrome tools as a separate MCP server with its own permanent sign-in on the extension's account. See [Keep Chrome connected](#keep-chrome-connected-when-the-account-changes).
-- **`cswap desktop` (experimental): the Claude desktop app follows the active account.** It's covered by tests but hasn't been tried on a real desktop app yet.
+## Installation
 
-Install it in place of claude-swap (they share the `cswap` command), and re-run the same line to update:
+### Install or update this fork
+
+Both versions provide `cswap`. This command replaces the upstream installation. Rerun it to update the fork.
 
 ```bash
 uv tool install --force "claude-swap[menubar] @ git+https://github.com/kayahickindev/cswap"
 ```
 
-Then add your accounts and turn on switching as described in [Usage](#usage): `cswap auto` in a terminal, or `cswap menubar --install-service` with *Settings → Auto-switch accounts* on.
+[Add your accounts](#usage), then run `cswap auto` in a terminal or `cswap menubar --install-service` with *Settings → Auto-switch accounts* enabled.
 
-Everything else below is claude-swap's own documentation.
+### Fork features
+
+- [Automatic switching](#automatic-switching) accounts for refusals, recent usage and manual choices. [Herdr](https://herdr.dev) can resume stalled sessions. `best` is the default. Opt into `consume-first` for upcoming resets or `tiered` for model limits. `weeklyBurnPctPerHour` defaults to 5 percentage points per active hour.
+- [Chrome](#keep-chrome-connected-when-the-account-changes) keeps a separate sign-in across switches.
+- [Desktop on macOS](#make-the-claude-desktop-app-follow-macos) can follow the active account. This is experimental, with automated tests only.
+
+### Codex
+
+**Use `cswap codex add` to sign in.** `codex login` overwrites the active stored login. Each login has its own folder. `~/.codex/auth.json` points to the active one so refreshes reach the right account.
+
+- `cswap codex add --adopt` takes the current login. `cswap codex list` shows 5-hour and weekly usage.
+- `cswap codex home <dir>` selects the rotating home. Logins pinned to other homes stay outside rotation.
+- `cswap codex auto` moves new sessions to the login with the most room before the current one runs out. Add `--install-service` to keep it running.
+
+Existing sessions keep their original login. After a switch, Herdr agents on the rotating home resume the same conversation (`codex resume`) when idle, or immediately with “continue” if rate-limited. The home’s running app-server daemon restarts too. An orchestrator can instead call `cswap codex sync --agent NAME` before each task.
 
 ---
 
-Multi-account switcher for Claude Code. Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
-
-## Installation
+**Upstream only.** The installation and update commands below are for the original claude-swap. To keep this fork, use [the fork command](#install-or-update-this-fork).
 
 ### Using uv (recommended)
 

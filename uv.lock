@@ -9,7 +9,7 @@ resolution-markers = [
 
 [[package]]
 name = "claude-swap"
-version = "0.28.0b1+kaya.tiered22"
+version = "0.28.0b1+kaya.tiered23"
 source = { editable = "." }
 dependencies = [
     { name = "keyring", marker = "sys_platform == 'win32'" },
