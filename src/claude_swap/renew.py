@@ -596,13 +596,14 @@ def alert_worthy(switcher, failed: list[Outcome], days: float, now: float) -> li
 
 def _run_lock(switcher):
     """Hold the renew lock, or None when another renew holds it."""
-    try:
-        import fcntl
-    except ImportError:  # Windows: no advisory lock, run unlocked
-        return True
     handle = open(Path(switcher.backup_dir) / "renew.lock", "w")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
         return None

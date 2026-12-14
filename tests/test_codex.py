@@ -109,7 +109,13 @@ class TestStore:
         assert live.is_symlink()
         assert live.resolve() == h.store.slot_auth("1").resolve()
         assert h.store.slot_auth("1").stat().st_ino == inode
-        assert oct(h.store.slot_auth("1").stat().st_mode & 0o777) == "0o600"
+        if os.name == "nt":
+            # Windows chmod only controls the read-only attribute. The
+            # login must still point at the same writable file for refresh.
+            assert live.samefile(h.store.slot_auth("1"))
+            assert os.access(live, os.W_OK)
+        else:
+            assert oct(h.store.slot_auth("1").stat().st_mode & 0o777) == "0o600"
         assert h.store.adopt_live().number == "1"
 
     def test_add_stores_a_new_login_and_leaves_the_live_one(self, h):
@@ -505,3 +511,57 @@ class TestFiveHourAxis:
         )
         assert engine.tick() == "switched"
         assert h.store.active_number() == "3"
+
+
+def test_explicit_relogin_replaces_a_cached_balance_but_timeout_keeps_it(h):
+    from dataclasses import replace
+    h.write_live(PRO)
+    h.store.adopt_live()
+    h.readings[PRO[0]] = replace(_usage(10, 45), banked_resets=[{"kind": "full", "count": 1}])
+    h.store.refresh_usage()
+    h.readings[PRO[0]] = _usage(None, 0, error="timeout")
+    h.store.refresh_usage()
+    assert h.store.resolve("1").usage.banked_resets == [{"kind": "full", "count": 1}]
+    h.readings[PRO[0]] = _usage(None, 0, error="401 Unauthorized")
+    h.store.refresh_usage()
+    wire = h.store.resolve("1").usage.to_json()
+    assert wire["reloginRequired"] is True and "bankedResets" not in wire
+    assert wire["bindingPct"] == 45  # the display signal does not change rotation
+
+
+def test_empty_reset_balance_uses_count_poll_until_a_new_grant(h, monkeypatch):
+    from dataclasses import replace
+    h.write_live(PRO)
+    h.store.adopt_live()
+    h.store._usage_reader = None
+    reads = []
+
+    def read(codex, home, *, details):
+        reads.append(details)
+        rows = [] if len(reads) == 1 else [{"kind": "unknown", "count": 1}]
+        return replace(_usage(45, 20), banked_resets=rows)
+
+    monkeypatch.setattr("claude_swap.codex.read_usage", read)
+    for _ in range(3):
+        h.store.refresh_usage()
+    assert reads == [True, False, True]
+
+
+def test_relabel_drops_old_reset_inventory_even_during_an_inflight_read(h):
+    from dataclasses import replace
+    h.write_live(SEAT_OPS)
+    h.store.adopt_live()
+    old = replace(_usage(38, 77), banked_resets=[{"kind": "full", "count": 2}])
+    h.readings[SEAT_OPS[0]] = old
+    h.store.refresh_usage()
+    assert h.store.resolve("1").usage.banked_resets == old.banked_resets
+
+    def replace_during_read(home):
+        h.write_live(SEAT_HELLO)
+        assert h.store.check_slots()
+        return old
+
+    h.store._usage_reader = replace_during_read
+    h.store.refresh_usage()
+    after = h.store.resolve("1")
+    assert after.email == SEAT_HELLO[0] and after.usage is None

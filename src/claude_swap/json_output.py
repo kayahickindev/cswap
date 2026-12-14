@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timezone
 
-from claude_swap import oauth, pace
+from claude_swap import oauth, pace, resets
 
 # Bump only on a breaking change to any payload shape. Scripts key off this.
 SCHEMA_VERSION = 1
@@ -130,6 +130,8 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
         out["spend"] = spend_out
     if "scoped" in usage:
         out["scoped"] = [_scoped_window_to_json(w, fetched_at) for w in usage["scoped"]]
+    if (banked := resets.current(usage.get("banked_resets"))) is not None:
+        out["bankedResets"] = banked
     return out
 
 
@@ -204,6 +206,8 @@ def usage_from_json(usage: object) -> dict:
         out["scoped"] = scoped
     if not out:
         raise ValueError("usage carries no windows")
+    if (banked := resets.current(usage.get("bankedResets"))) is not None:
+        out["banked_resets"] = banked
     return out
 
 

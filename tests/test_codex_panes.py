@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 from claude_swap.codex_panes import STALL_RE, CodexPaneSync, codex_args, session_id
@@ -97,7 +98,9 @@ def test_pane_started_on_the_old_login_restarts_into_its_conversation(tmp_path):
         {"pane": "wD:p1", "name": "sec-scanner", "session": "thread-1", "continued": False}
     ]
     run = next(c for c in fake.calls if c[1:3] == ["pane", "run"])
-    assert run[4] == f"env CODEX_HOME={daybreak} codex --yolo resume thread-1"
+    assert shlex.split(run[4]) == [
+        "env", f"CODEX_HOME={daybreak}", "codex", "--yolo", "resume", "thread-1"
+    ]
     assert ["herdr", "agent", "rename", "wD:p1", "sec-scanner"] in fake.calls
 
 
