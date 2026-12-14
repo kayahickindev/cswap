@@ -576,14 +576,10 @@ class CodexStore:
         try:
             if not auth.is_symlink():
                 return None
-            target = Path(os.readlink(auth))
-        except OSError:
-            return None
-        if not target.is_absolute():
-            target = auth.parent / target
-        try:
-            relative = target.resolve().relative_to(self.slots.resolve())
-        except (OSError, ValueError):
+            # Resolve the link itself. Windows readlink returns the
+            # substitution path with a device prefix, unlike slots.resolve().
+            relative = auth.resolve().relative_to(self.slots.resolve())
+        except (OSError, RuntimeError, ValueError):
             return None
         parts = relative.parts
         if len(parts) == 2 and parts[1] == AUTH_FILENAME:

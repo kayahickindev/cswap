@@ -109,7 +109,13 @@ class TestStore:
         assert live.is_symlink()
         assert live.resolve() == h.store.slot_auth("1").resolve()
         assert h.store.slot_auth("1").stat().st_ino == inode
-        assert oct(h.store.slot_auth("1").stat().st_mode & 0o777) == "0o600"
+        if os.name == "nt":
+            # Windows chmod only controls the read-only attribute. The
+            # login must still point at the same writable file for refresh.
+            assert live.samefile(h.store.slot_auth("1"))
+            assert os.access(live, os.W_OK)
+        else:
+            assert oct(h.store.slot_auth("1").stat().st_mode & 0o777) == "0o600"
         assert h.store.adopt_live().number == "1"
 
     def test_add_stores_a_new_login_and_leaves_the_live_one(self, h):
