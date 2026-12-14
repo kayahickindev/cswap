@@ -8588,9 +8588,10 @@ class TestStoppedSessionWatch:
 
         monkeypatch.setattr(autoswitch.subprocess, "run", fake_run)
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         autoswitch.command_alert("~/bin/notify --now")("3 sessions stopped")
         assert done.wait(5)
-        assert calls == [[f"{tmp_path}/bin/notify", "--now", "3 sessions stopped"]]
+        assert calls == [[str(tmp_path / "bin" / "notify"), "--now", "3 sessions stopped"]]
 
 
 def test_stall_alert_text_is_plain_and_alternates():
