@@ -118,6 +118,24 @@ def session_hooks(
     }
 
 
+def stall_alert_text(count: int, text: str, since: float) -> str:
+    """The text Kaya gets when a login change stops sessions: a Hey or Yo
+    opener (alternating with the login change, never random), plain words
+    and no raw error, model ID or path, which read as internals on a phone."""
+    opener = ("Hey", "Yo")[int(since) % 2]
+    lowered = text.lower()
+    if "model" in lowered:
+        why = "The new account can't use their model."
+    elif "another account" in lowered or "log" in lowered or "auth" in lowered:
+        why = "They're still tied to the old login."
+    else:
+        why = "The new login is turning them away."
+    return (
+        f"{opener}, {count} Claude Code sessions stopped right after the "
+        f"account switch. {why} They need a look."
+    )
+
+
 def command_alert(command: str) -> Callable[[str], None]:
     """An alert hook that runs ``command`` with the message as its last
     argument, off the tick thread so a slow command never delays a switch."""
@@ -1674,10 +1692,7 @@ class AutoSwitchEngine:
         )
         alerted = self._alert is not None and alert_due and not self.dry_run
         if alerted:
-            self._alert(
-                f"cswap: {count} Claude Code sessions stopped after the "
-                f"account switch: {text}"[:ALERT_MAX_CHARS]
-            )
+            self._alert(stall_alert_text(count, text, since)[:ALERT_MAX_CHARS])
         self._emit(
             StallEvent(
                 sessions=count,

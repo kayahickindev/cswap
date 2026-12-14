@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import oauth, poll_policy
+from claude_swap import autoswitch, oauth, poll_policy
 from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
     _weekly_rescaled,
@@ -8434,8 +8434,10 @@ class TestStoppedSessionWatch:
         assert stall.alerted is True
         assert stall.to_json()["event"] == "stall"
         assert len(alerts) == 1
-        assert alerts[0].startswith("cswap: 3 Claude Code sessions stopped")
-        assert self.TEXT[:40] in alerts[0]
+        assert alerts[0].split(", ", 1)[0] in ("Hey", "Yo")
+        assert "3 Claude Code sessions stopped right after the account switch" in alerts[0]
+        assert "still tied to the old login" in alerts[0]
+        assert self.TEXT not in alerts[0], "the raw error stays in the log"
         assert len(alerts[0]) <= 190
         # The same login change is reported once, however long it is watched.
         stops.append(self._stop(h, "s4"))
@@ -8589,3 +8591,18 @@ class TestStoppedSessionWatch:
         autoswitch.command_alert("~/bin/notify --now")("3 sessions stopped")
         assert done.wait(5)
         assert calls == [[f"{tmp_path}/bin/notify", "--now", "3 sessions stopped"]]
+
+
+def test_stall_alert_text_is_plain_and_alternates():
+    model = autoswitch.stall_alert_text(
+        3, "There's an issue with the selected model (claude-x-1). Run /model", 1000.0
+    )
+    assert model == (
+        "Hey, 3 Claude Code sessions stopped right after the account switch. "
+        "The new account can't use their model. They need a look."
+    )
+    other = autoswitch.stall_alert_text(2, "Something else went wrong", 1001.0)
+    assert other.startswith("Yo, 2 Claude Code sessions")
+    assert "turning them away" in other
+    for msg in (model, other):
+        assert len(msg) < 190 and "http" not in msg and "/" not in msg
