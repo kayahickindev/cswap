@@ -769,6 +769,7 @@ class CodexStore:
         notes = []
         with self._lock:
             data = self._read_index()
+            cache = self._read_usage_cache()
             for number, record in data["accounts"].items():
                 identity = read_identity(self.slot_auth(number))
                 if identity is None:
@@ -780,7 +781,11 @@ class CodexStore:
                         f"(was {record.get('email')}); a plain `codex login` replaced it"
                     )
                     data["accounts"][number] = {**self._record(identity), "added": record.get("added")}
+                    # The old reading belongs to a different login, even
+                    # when both seats share the same workspace.
+                    cache.pop(number, None)
             if notes:
+                self._write_usage_cache(cache)
                 self._write_index(data)
         return notes
 
@@ -828,7 +833,14 @@ class CodexStore:
                     results[number] = usage
         with self._lock:
             cache = self._read_usage_cache()
+            latest = self._read_index()["accounts"]
             for number, usage in results.items():
+                # A slot can be removed or relabelled during the network read.
+                record = latest.get(number)
+                if not record or accounts[number].key != (
+                    record.get("userId") or record.get("email", "").lower(), record.get("accountId", "")
+                ):
+                    continue
                 previous = cache.get(number)
                 if usage.error is not None and isinstance(previous, dict) and not previous.get("error"):
                     # Leave the existing quota fallback and rotation unchanged.
@@ -839,7 +851,7 @@ class CodexStore:
                     continue
                 cache[number] = usage.to_json()
             for number in list(cache):
-                if number not in accounts:
+                if number not in latest:
                     cache.pop(number)
             self._write_usage_cache(cache)
         return results

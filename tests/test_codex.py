@@ -539,3 +539,23 @@ def test_empty_reset_balance_uses_count_poll_until_a_new_grant(h, monkeypatch):
     for _ in range(3):
         h.store.refresh_usage()
     assert reads == [True, False, True]
+
+
+def test_relabel_drops_old_reset_inventory_even_during_an_inflight_read(h):
+    from dataclasses import replace
+    h.write_live(SEAT_OPS)
+    h.store.adopt_live()
+    old = replace(_usage(38, 77), banked_resets=[{"kind": "full", "count": 2}])
+    h.readings[SEAT_OPS[0]] = old
+    h.store.refresh_usage()
+    assert h.store.resolve("1").usage.banked_resets == old.banked_resets
+
+    def replace_during_read(home):
+        h.write_live(SEAT_HELLO)
+        assert h.store.check_slots()
+        return old
+
+    h.store._usage_reader = replace_during_read
+    h.store.refresh_usage()
+    after = h.store.resolve("1")
+    assert after.email == SEAT_HELLO[0] and after.usage is None
