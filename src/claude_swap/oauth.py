@@ -5,13 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import shutil
 import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
+from claude_swap import __version__, resets
 from claude_swap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -394,13 +398,30 @@ def fresh_reset_strings(window: dict) -> tuple[str, str] | None:
     return None
 
 
+def _usage_client() -> str:
+    """Identify cswap and the local Claude Code version whose usage we read.
+
+    The native install links claude to versions/<semver>. The usage service
+    may omit resets for an unknown client. Do not run the binary or guess
+    a version when the install cannot be identified.
+    """
+    client = f"claude-swap/{__version__}"
+    try:
+        binary = Path(shutil.which("claude") or Path.home() / ".local/bin/claude").resolve(strict=True)
+        if binary.parent.name == "versions" and re.fullmatch(r"\d+\.\d+\.\d+", binary.name):
+            return f"claude-cli/{binary.name} (external, cli) {client}"
+    except (OSError, RuntimeError):
+        pass
+    return client
+
+
 def request_usage_data(access_token: str) -> dict:
     """Request raw utilization data from the Anthropic usage API."""
-    url = "https://api.anthropic.com/api/oauth/usage"
+    url = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
     headers = {
         "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
-        "User-Agent": "claude-swap/1.0",
+        "User-Agent": _usage_client(),
     }
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=5) as resp:
@@ -463,7 +484,7 @@ def _log_usage_failure(
 
 def build_usage_result(data: dict) -> dict | None:
     """Normalize raw usage API data into the structure used by the CLI."""
-    _logger.debug("Usage API response: %s", json.dumps(data, indent=2))
+    _logger.debug("Usage API fields: %s", list(data))
 
     result = {}
 
@@ -532,6 +553,9 @@ def build_usage_result(data: dict) -> dict | None:
         if scoped:
             result["scoped"] = scoped
 
+    # A reset alone is never evidence that an account has quota.
+    if result and (banked := resets.claude(data.get("cedar_ember"))) is not None:
+        result["banked_resets"] = banked
     return result if result else None
 
 

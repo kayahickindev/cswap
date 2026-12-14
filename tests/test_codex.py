@@ -505,3 +505,37 @@ class TestFiveHourAxis:
         )
         assert engine.tick() == "switched"
         assert h.store.active_number() == "3"
+
+
+def test_explicit_relogin_replaces_a_cached_balance_but_timeout_keeps_it(h):
+    from dataclasses import replace
+    h.write_live(PRO)
+    h.store.adopt_live()
+    h.readings[PRO[0]] = replace(_usage(10, 45), banked_resets=[{"kind": "full", "count": 1}])
+    h.store.refresh_usage()
+    h.readings[PRO[0]] = _usage(None, 0, error="timeout")
+    h.store.refresh_usage()
+    assert h.store.resolve("1").usage.banked_resets == [{"kind": "full", "count": 1}]
+    h.readings[PRO[0]] = _usage(None, 0, error="401 Unauthorized")
+    h.store.refresh_usage()
+    wire = h.store.resolve("1").usage.to_json()
+    assert wire["reloginRequired"] is True and "bankedResets" not in wire
+    assert wire["bindingPct"] == 45  # the display signal does not change rotation
+
+
+def test_empty_reset_balance_uses_count_poll_until_a_new_grant(h, monkeypatch):
+    from dataclasses import replace
+    h.write_live(PRO)
+    h.store.adopt_live()
+    h.store._usage_reader = None
+    reads = []
+
+    def read(codex, home, *, details):
+        reads.append(details)
+        rows = [] if len(reads) == 1 else [{"kind": "unknown", "count": 1}]
+        return replace(_usage(45, 20), banked_resets=rows)
+
+    monkeypatch.setattr("claude_swap.codex.read_usage", read)
+    for _ in range(3):
+        h.store.refresh_usage()
+    assert reads == [True, False, True]

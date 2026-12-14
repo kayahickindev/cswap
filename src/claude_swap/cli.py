@@ -421,7 +421,7 @@ Then:
 
 
 def _codex_command(argv: list[str]) -> None:
-    """Handle `cswap codex [list|add|switch|remove|auto]`."""
+    """Handle `cswap codex [list|status|add|switch|remove|auto]`."""
     parser = argparse.ArgumentParser(
         prog="cswap codex",
         description=(
@@ -434,7 +434,8 @@ def _codex_command(argv: list[str]) -> None:
 Examples:
   cswap codex add --adopt         # store the login Codex uses now
   cswap codex add                 # log in another account (opens the browser)
-  cswap codex list                # every login with its 5h / weekly usage
+  cswap codex list                # usage and banked resets for each login
+  cswap codex status              # current login, even without managed slots
   cswap codex switch 2            # new Codex sessions use account 2
   cswap codex auto                # switch before the live login runs out
   cswap codex auto --install-service   # same, started at login by launchd
@@ -447,11 +448,11 @@ over whichever stored login is active.
     )
     parser.add_argument(
         "action", nargs="?", default="list",
-        choices=("list", "add", "switch", "remove", "auto", "home", "sync"),
+        choices=("list", "status", "add", "switch", "remove", "auto", "home", "sync"),
     )
     parser.add_argument("target", nargs="?", help="switch/remove: account number or email; home: path")
     parser.add_argument("--agent", help="sync: only this Herdr agent (name or pane id)")
-    parser.add_argument("--json", action="store_true", help="list/auto: JSON output")
+    parser.add_argument("--json", action="store_true", help="list/status/auto: JSON output")
     parser.add_argument("--cached", action="store_true", help="list: last stored readings, no fetch")
     parser.add_argument("--adopt", action="store_true", help="add: store the login Codex is using now")
     parser.add_argument("--once", action="store_true", help="auto: one check, then exit")
@@ -473,12 +474,22 @@ over whichever stored login is active.
         CodexStore,
         auto_service_label,
         describe_usage,
+        live_codex_home,
+        read_usage,
     )
     from claude_swap.paths import get_backup_root
 
     store = CodexStore(get_backup_root())
     try:
-        if args.action == "list":
+        if args.action == "status":
+            if args.cached:
+                parser.error("--cached requires list")
+            usage = read_usage(store.codex, live_codex_home(), timeout=5)
+            if args.json:
+                print(json.dumps({"schemaVersion": 1, "usage": usage.to_json()}))
+            else:
+                print(describe_usage(usage))
+        elif args.action == "list":
             if not args.cached and store.accounts():
                 store.refresh_usage()
             accounts = store.accounts()

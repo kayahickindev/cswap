@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from claude_swap import resets
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.locking import FileLock
 
@@ -168,6 +169,13 @@ class CodexUsage:
     limit_reached: bool
     fetched_at: float
     error: str | None = None
+    banked_resets: list[dict] | None = None
+    relogin_required: bool = False
+
+    @property
+    def needs_relogin(self) -> bool:
+        message = (self.error or "").lower()
+        return self.relogin_required or "401 unauthorized" in message or "token_revoked" in message
 
     @property
     def binding_pct(self) -> float | None:
@@ -232,7 +240,7 @@ class CodexUsage:
         return five if five is not None else self.binding_pct
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "windows": [
                 {
                     "label": w.label,
@@ -247,6 +255,11 @@ class CodexUsage:
             "fetchedAt": _iso(self.fetched_at),
             "error": self.error,
         }
+        if self.needs_relogin:
+            out["reloginRequired"] = True
+        elif (banked := resets.current(self.banked_resets)) is not None:
+            out["bankedResets"] = banked
+        return out
 
     @classmethod
     def from_json(cls, data: dict) -> "CodexUsage | None":
@@ -266,6 +279,8 @@ class CodexUsage:
                 limit_reached=bool(data.get("limitReached")),
                 fetched_at=fetched or 0.0,
                 error=data.get("error"),
+                banked_resets=resets.current(data.get("bankedResets")),
+                relogin_required=data.get("reloginRequired") is True,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -303,12 +318,12 @@ def parse_rate_limits(result: dict, now: float) -> CodexUsage:
                 continue
             minutes = window.get("windowDurationMins") or 0
             label = "5h" if minutes <= _FIVE_HOUR_MAX_MINS else "7d"
-            resets = window.get("resetsAt")
+            resets_at = window.get("resetsAt")
             windows.append(
                 CodexWindow(
                     label=prefix + label,
                     pct=float(window.get("usedPercent") or 0),
-                    resets_at=float(resets) if isinstance(resets, (int, float)) else None,
+                    resets_at=float(resets_at) if isinstance(resets_at, (int, float)) else None,
                 )
             )
     return CodexUsage(
@@ -316,20 +331,22 @@ def parse_rate_limits(result: dict, now: float) -> CodexUsage:
         usage_allowed=result.get("ordinaryUsageAllowed"),
         limit_reached=reached,
         fetched_at=now,
+        banked_resets=resets.codex(result.get("rateLimitResetCredits"), now=now),
     )
 
 
 def read_usage(
-    codex: str, codex_home: Path, *, timeout: float = USAGE_TIMEOUT_S
+    codex: str, codex_home: Path, *, timeout: float = USAGE_TIMEOUT_S, details: bool = True
 ) -> CodexUsage:
     """Ask ``codex app-server`` running on ``codex_home`` for its limits."""
     now = time.time()
+    params = json.dumps({"excludeResetCreditDetails": not details})
     requests = (
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
         '{"clientInfo":{"name":"cswap","title":"cswap","version":"1"}}}\n'
         '{"jsonrpc":"2.0","method":"initialized"}\n'
         '{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read",'
-        '"params":{"excludeResetCreditDetails":true}}\n'
+        '"params":' + params + '}\n'
     )
     env = dict(os.environ, CODEX_HOME=str(codex_home))
     try:
@@ -793,19 +810,32 @@ class CodexStore:
         and keep the last good reading of any account whose read failed."""
         accounts = {a.number: a for a in self.accounts()}
         wanted = [n for n in (numbers or list(accounts)) if n in accounts]
-        reader = self._usage_reader or (lambda home: read_usage(self.codex, home))
+
+        def read(number: str) -> CodexUsage:
+            home = self.slot_dir(number)
+            if self._usage_reader:
+                return self._usage_reader(home)
+            previous = accounts[number].usage
+            # An empty balance needs only the ordinary count poll. A new
+            # grant appears on that poll and gets its details on the next.
+            details = previous is None or previous.banked_resets != []
+            return read_usage(self.codex, home, details=details)
+
         results: dict[str, CodexUsage] = {}
         if wanted:
             with ThreadPoolExecutor(max_workers=min(6, len(wanted))) as pool:
-                for number, usage in zip(
-                    wanted, pool.map(lambda n: reader(self.slot_dir(n)), wanted)
-                ):
+                for number, usage in zip(wanted, pool.map(read, wanted)):
                     results[number] = usage
         with self._lock:
             cache = self._read_usage_cache()
             for number, usage in results.items():
                 previous = cache.get(number)
                 if usage.error is not None and isinstance(previous, dict) and not previous.get("error"):
+                    # Leave the existing quota fallback and rotation unchanged.
+                    # A revoked login cannot confirm a banked balance.
+                    if usage.needs_relogin:
+                        previous.pop("bankedResets", None)
+                        previous["reloginRequired"] = True
                     continue
                 cache[number] = usage.to_json()
             for number in list(cache):
@@ -995,10 +1025,14 @@ def auto_service_label() -> str:
 def describe_usage(usage: CodexUsage | None) -> str:
     if usage is None:
         return "not read yet"
+    if usage.needs_relogin:
+        return "sign in again to read usage"
     if usage.error:
         return f"unreadable ({usage.error})"
     parts = [f"{w.label} {w.pct:.0f}%" for w in usage.windows]
     if usage.usage_allowed is False:
         parts.append("out of included usage")
+    if banked := resets.describe(usage.banked_resets):
+        parts.append(banked)
     return " · ".join(parts) or "no limits reported"
 

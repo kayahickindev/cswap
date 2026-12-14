@@ -26,7 +26,7 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from claude_swap import oauth, pace
+from claude_swap import oauth, pace, resets
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -158,7 +158,10 @@ def _format_usage_lines(usage: dict, fetched_at: float | None = None) -> list[st
         else:
             rows.append((w["name"], f"{w['pct']:>3.0f}%{marker}"))
     width = max((len(label) for label, _ in rows), default=0) + 1  # label + ':'
-    return [f"{label + ':':<{width}} {body}" for label, body in rows]
+    lines = [f"{label + ':':<{width}} {body}" for label, body in rows]
+    if banked := resets.describe(usage.get("banked_resets")):
+        lines.append(banked)
+    return lines
 
 
 # Human notes for sentinel usage states (fallback: the raw sentinel string).

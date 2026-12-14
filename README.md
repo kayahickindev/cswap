@@ -20,6 +20,16 @@ uv tool install --force "claude-swap[menubar] @ git+https://github.com/kayahicki
 - [Chrome](#keep-chrome-connected-when-the-account-changes) keeps a separate sign-in across switches.
 - [Desktop on macOS](#make-the-claude-desktop-app-follow-macos) can follow the active account. This is experimental, with automated tests only.
 
+### Banked resets
+
+Run `cswap list` for Claude or `cswap codex list` for managed Codex accounts. `cswap codex status` reads the current Codex login, even without managed slots. The [NotchLimits companion](https://github.com/kayahickindev/NotchLimits) shows these balances beside each account on macOS.
+
+- The existing signed-in usage reads supply the balance. Nothing here buys or uses a reset, changes the account selection, or adds resets to the quota used for switching.
+- [Claude resets](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset) can cover a session, a week, all limits or Fable. The reader identifies the local native Claude Code version and cswap. The optional reset data may be missing on older clients or other installs.
+- [Codex resets](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex) come from the app server. A full reset covers the main allowances on that plan. When only a count is available, the type is unspecified until a detailed reading. Automatic refreshes and purchase offers do not count.
+
+With `--json`, `usage.bankedResets` is an array of groups like `{"kind":"fable","count":2,"expiresAt":"2027-03-09T07:59:00Z"}`. Sum the counts, not the number of groups. A missing field means unknown. An empty array means zero. Paused grants carry `paused: true`. A reset can be banked even while redemption is temporarily unavailable. Expired grants drop out on cached reads. Restart a running auto service after updating so its reads include resets.
+
 ### Codex
 
 **Use `cswap codex add` to sign in.** `codex login` overwrites the active stored login. Each login has its own folder. `~/.codex/auth.json` points to the active one so refreshes reach the right account.
