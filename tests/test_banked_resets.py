@@ -166,3 +166,23 @@ def test_codex_usage_request_has_no_redemption_method(tmp_path):
     assert usage.banked_resets == []
     assert [r["method"] for r in requests] == ["initialize", "initialized", "account/rateLimits/read"]
     assert requests[-1]["params"]["excludeResetCreditDetails"] is False
+
+
+def test_usage_version_from_homebrew_or_the_real_package_only(tmp_path):
+    brew = tmp_path / "Caskroom" / "claude-code" / "2.1.345" / "claude"
+    brew.parent.mkdir(parents=True)
+    brew.touch()
+    with patch("shutil.which", return_value=str(brew)):
+        assert "claude-cli/2.1.345" in oauth._usage_client()
+
+    binary = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    package = binary.with_name("package.json")
+    with patch("shutil.which", return_value=str(binary)):
+        for bad in ("{", '[]', '{"name":"other","version":"2.1.345"}',
+                    '{"name":"@anthropic-ai/claude-code","version":"bad\\nversion"}'):
+            package.write_text(bad)
+            assert oauth._usage_client().startswith("claude-swap/")
+        package.write_text('{"name":"@anthropic-ai/claude-code","version":"2.1.345"}')
+        assert "claude-cli/2.1.345" in oauth._usage_client()

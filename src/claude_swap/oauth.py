@@ -408,9 +408,18 @@ def _usage_client() -> str:
     client = f"claude-swap/{__version__}"
     try:
         binary = Path(shutil.which("claude") or Path.home() / ".local/bin/claude").resolve(strict=True)
-        if binary.parent.name == "versions" and re.fullmatch(r"\d+\.\d+\.\d+", binary.name):
-            return f"claude-cli/{binary.name} (external, cli) {client}"
-    except (OSError, RuntimeError):
+        version = None
+        if binary.parent.name == "versions":
+            version = binary.name
+        elif binary.match("Caskroom/claude-code/*/claude"):
+            version = binary.parent.name
+        elif binary.match("@anthropic-ai/claude-code/cli.js"):
+            package = json.loads(binary.with_name("package.json").read_text(encoding="utf-8"))
+            if isinstance(package, dict) and package.get("name") == "@anthropic-ai/claude-code":
+                version = package.get("version")
+        if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+", version):
+            return f"claude-cli/{version} (external, cli) {client}"
+    except (OSError, RuntimeError, ValueError):
         pass
     return client
 
