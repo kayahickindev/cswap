@@ -106,21 +106,51 @@ needs-sign-in line.
    d. Continue at step 3. The footer must now say {email}."""
 
 _GOOGLE_STEPS = """\
-On the "Log in" page click "Continue with Google". If the page instead \
-asks for single sign-on, make sure the email field holds {email} and click \
-"Continue with SSO". Google then shows "Choose an account", in this tab or a \
-new one. Click exactly {email}. If {email} is not listed, or Google asks for a \
+On the "Log in" page type {email} in the email field and look for "Continue \
+with SSO" (it may appear after you type the email). Use only that button: \
+"Continue with Google" opens a separate window your tools cannot reach. If \
+there is no "Continue with SSO", do not continue: close your tabs and end with \
+the {fail_line} line. After "Continue with SSO", Google shows "Choose an \
+account" in this tab. Click exactly {email}. If {email} is not listed, or Google asks for a \
 password, a passkey, a code or any other proof, do not continue: close your \
 tabs and end with the {fail_line} line. If Google asks to confirm signing in \
 to Claude, click Continue. Wait until claude.ai shows you signed in."""
 
-_OTHER_SWITCH_GOOGLE = """\
-sign this browser in to claude.ai as {email} with Google:
-   a. If the footer names another account, click "Switch account". You land \
-on a "Log in" page.
-   b. {google_steps}
-   c. Open the link from step 1 again in your tab and continue at step 3. The \
-footer must now say {email}."""
+_GOOGLE_FIRST_PROMPT = """\
+You are finishing a Claude Code sign-in in the user's Chrome. Use only the \
+browser tools. Work in tabs that you open yourself and never touch any other \
+tab.
+
+Target account: {email}
+Target organization: {org_label}
+
+The approval link approves at once for whoever is signed in to claude.ai, so \
+the browser must be signed in as {email} BEFORE you open it.
+
+Steps:
+1. Open https://claude.ai in a new tab and read which account is signed in \
+(the account menu in the bottom left corner shows the email).
+2. If it is not {email}: log out from that account menu (skip this if no one \
+is signed in). {google_steps} Then check the account menu shows {email}.
+3. Only now open this link in your tab: {url}
+4. If the page asks you to select an organization, pick {org_label}.
+5. If the page is titled "Claude Code would like to connect to your Claude \
+chat account", check its footer says {email}, then click Authorize. If the \
+footer names any other account, do not click anything: close your tabs and \
+end with the needs-sign-in line.
+6. Wait until the page says the sign-in was successful or moves to a \
+localhost page.
+7. Close every tab you opened or that opened from your clicks, including the \
+success page.
+
+Rules: never type a password, never approve for any other account or \
+organization, and do nothing outside these steps.
+
+End your reply with exactly one line:
+RESULT: ok
+RESULT: needs-sign-in <the account the browser was signed in to, or none>
+RESULT: failed <one short reason>
+"""
 
 _HOME_PROMPT = """\
 Make sure the user's Chrome is signed in to claude.ai as {email}. Use only \
@@ -359,6 +389,200 @@ def add_login_ends(switcher, payload: dict) -> None:
         pass
 
 
+# -- dedicated browser -----------------------------------------------------------
+
+DEFAULT_CHROME_APP = "Google Chrome"
+# No extensions: a browser extension signed in to an account (Claude in Chrome)
+# would offer this Chrome to every agent session on that account.
+# The renderer's accessibility tree lets ``approve_in_own_chrome`` press
+# Authorize through macOS accessibility: no debugger attached (claude.ai's
+# browser check refuses a debugged page) and no focus taken from the user.
+_CHROME_FLAGS = (
+    "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+    "--force-renderer-accessibility",
+)
+APPROVE_WAIT_S = 90.0
+
+# JXA: in Chrome process argv[0], press the "Authorize" button only when the
+# page says it is signed in as argv[1]. Prints pressed, done, other <text>
+# or wait.
+_AX_APPROVE_JS = r"""
+ObjC.import('ApplicationServices');
+function run(argv) {
+  const app = $.AXUIElementCreateApplication(parseInt(argv[0]));
+  const email = argv[1].toLowerCase();
+  function attr(e, name) {
+    const out = Ref();
+    if ($.AXUIElementCopyAttributeValue(e, $(name), out) !== 0) return null;
+    return out[0];
+  }
+  function str(e, name) {
+    const v = attr(e, name);
+    if (!v) return '';
+    try { return String(ObjC.unwrap(ObjC.castRefToObject(v)) || ''); } catch (x) { return ''; }
+  }
+  function kids(e) {
+    const v = attr(e, 'AXChildren');
+    if (!v) return [];
+    const arr = ObjC.castRefToObject(v), out = [];
+    for (let i = 0; i < arr.count; i++) out.push(arr.objectAtIndex(i));
+    return out;
+  }
+  const texts = [], buttons = [];
+  function walk(e, d) {
+    if (d > 80) return;
+    const role = str(e, 'AXRole');
+    if (role === 'AXStaticText') texts.push(str(e, 'AXValue'));
+    if (role === 'AXButton') {
+      let label = str(e, 'AXTitle') || str(e, 'AXDescription');
+      if (!label) kids(e).forEach(k => { label += str(k, 'AXValue'); });
+      buttons.push([label.trim(), e]);
+    }
+    kids(e).forEach(k => walk(k, d + 1));
+  }
+  const wins = attr(app, 'AXWindows');
+  if (!wins) return 'wait';
+  const warr = ObjC.castRefToObject(wins);
+  for (let i = 0; i < warr.count; i++) walk(warr.objectAtIndex(i), 0);
+  const page = texts.join(' ');
+  if (/all set up for Claude Code|sign-in was successful/i.test(page)) return 'done';
+  const m = page.match(/(?:Signed|Logged) in as\s+([^\s@]+@[^\s]+)/i);
+  if (!m) return 'wait';
+  if (m[1].toLowerCase() !== email) return 'other ' + m[1];
+  const b = buttons.find(x => x[0] === 'Authorize');
+  if (!b) return 'wait';
+  return $.AXUIElementPerformAction(b[1], $('AXPress')) === 0 ? 'pressed' : 'wait';
+}
+"""
+
+
+class RenewBrowser:
+    """Chrome folders of their own for accounts that should not share the
+    pinned Chrome (``--profile-dir``): one user-data folder per account
+    (``DIR/<email>``), kept signed in to claude.ai as that account.
+
+    claude.ai approves a Claude Code sign-in link at once for an account that
+    already approved Claude Code, so renewing one of these accounts only opens
+    the link in that account's own Chrome: no browser driver, no switching,
+    no emailed link. The identity gate in ``renew_slot`` still refuses a
+    sign-in for any other account or organization."""
+
+    def __init__(self, user_data_dir: Path, app: str = DEFAULT_CHROME_APP):
+        self.user_data_dir = Path(user_data_dir).expanduser()
+        self.app = app
+        self._started: dict[str, Path] = {}
+
+    def folder(self, email: str) -> Path:
+        return self.user_data_dir / email.strip().lower()
+
+    @staticmethod
+    def _flag(folder: Path) -> str:
+        return f"--user-data-dir={folder}"
+
+    def _main_pids(self, folder: Path) -> list[int]:
+        """Chrome's main process on ``folder`` (helpers carry --type=)."""
+        flag = self._flag(folder)
+        try:
+            out = subprocess.run(
+                ["pgrep", "-f", "--", flag], capture_output=True, text=True, check=False,
+            ).stdout
+        except OSError:
+            return []
+        pids = []
+        for raw in out.split():
+            try:
+                cmd = subprocess.run(
+                    ["ps", "-o", "command=", "-p", raw], capture_output=True, text=True, check=False,
+                ).stdout
+            except OSError:
+                continue
+            if flag in cmd and "--type=" not in cmd:
+                pids.append(int(raw))
+        return pids
+
+    def open_argv(self, email: str, url: str) -> list[str]:
+        """Open ``url`` in the account's Chrome, in the background. Not hidden:
+        claude.ai's browser check fails in a hidden window."""
+        return [
+            "open", "-g", "-n", "-a", self.app, "--args", self._flag(self.folder(email)),
+            *_CHROME_FLAGS, url,
+        ]
+
+    def approve_argv(self, email: str, url: str) -> list[str]:
+        """The browser step for a dedicated account: open the link in its Chrome
+        and press Authorize there (see ``approve_in_own_chrome``)."""
+        return [
+            sys.executable, "-c",
+            ("import sys; from claude_swap.renew import approve_in_own_chrome as a; "
+             "sys.exit(a(*sys.argv[1:]))"),
+            str(self.user_data_dir), self.app, email, url,
+        ]
+
+    def check(self, email: str) -> str | None:
+        """Why this account cannot be renewed here (None = it can)."""
+        if not self.folder(email).is_dir():
+            return (
+                f"no browser folder at {self.folder(email)} "
+                f"(sign it in with --open-profile {email})"
+            )
+        return None
+
+    def note_start(self, email: str) -> None:
+        """Remember to close the account's Chrome afterwards if it is not running now."""
+        folder = self.folder(email)
+        if not self._main_pids(folder):
+            self._started[email.strip().lower()] = folder
+
+    def stop(self) -> None:
+        """Quit every Chrome this run started."""
+        import signal
+
+        for folder in self._started.values():
+            for pid in self._main_pids(folder):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        self._started.clear()
+
+    def open_for_sign_in(self, email: str, url: str = "https://claude.ai/login") -> None:
+        """Open the account's folder in a normal window to sign claude.ai in by hand."""
+        folder = self.folder(email)
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        subprocess.run([
+            "open", "-n", "-a", self.app, "--args", self._flag(folder), *_CHROME_FLAGS, url,
+        ], check=False)
+
+
+def approve_in_own_chrome(user_data_dir: str, app: str, email: str, url: str) -> int:
+    """Open ``url`` in ``email``'s own Chrome and press Authorize once the page
+    shows it is signed in as ``email``. Prints one RESULT line."""
+    browser = RenewBrowser(Path(user_data_dir), app)
+    subprocess.run(browser.open_argv(email, url), capture_output=True, check=False)
+    deadline = time.time() + APPROVE_WAIT_S
+    last = ""
+    while time.time() < deadline:
+        time.sleep(2)
+        pids = browser._main_pids(browser.folder(email))
+        if not pids:
+            continue
+        try:
+            last = subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", _AX_APPROVE_JS, str(pids[0]), email],
+                capture_output=True, text=True, timeout=30, check=False,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if last in ("pressed", "done"):
+            print("RESULT: ok", flush=True)
+            return 0
+        if last.startswith("other"):
+            print(f"RESULT: needs-sign-in {last[6:]}", flush=True)
+            return 1
+    print(f"RESULT: failed the approval page never showed Authorize for {email} ({last or 'no page'})")
+    return 1
+
+
 # -- one renewal ---------------------------------------------------------------
 
 
@@ -375,11 +599,11 @@ def claude_prompt(
     google: frozenset[str] | None = None,
 ) -> str:
     if allow_switch and signs_in_with_google(google, slot.email):
-        other = _OTHER_SWITCH_GOOGLE.format(
-            email=slot.email,
+        return _GOOGLE_FIRST_PROMPT.format(
+            email=slot.email, org_label=_org_label(slot), url=url,
             google_steps=_GOOGLE_STEPS.format(email=slot.email, fail_line="needs-sign-in"),
         )
-    elif allow_switch:
+    if allow_switch:
         mail = _MAIL_STEPS.format(
             mail_url=_mail_url(slot.email, mailbox_for(mailboxes, slot.email)),
         )
@@ -394,10 +618,13 @@ def claude_prompt(
 def _browser_argv(
     browser: str, slot: Slot, url: str, claude_bin: str, allow_switch: bool,
     mailboxes: dict[str, str] | None = None, google: frozenset[str] | None = None,
+    dedicated: RenewBrowser | None = None,
 ) -> list[str] | None:
     """Command that approves the link, or None for by-hand mode."""
     if not browser or browser == "manual":
         return None
+    if dedicated is not None:
+        return dedicated.approve_argv(slot.email, url)
     if browser == "claude":
         return _claude_argv(claude_bin, claude_prompt(slot, url, allow_switch, mailboxes, google))
     return shlex.split(browser)
@@ -510,6 +737,7 @@ def renew_slot(
     allow_switch: bool = False,
     mailboxes: dict[str, str] | None = None,
     google: frozenset[str] | None = None,
+    dedicated: RenewBrowser | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     say=print,
     claude_bin: str | None = None,
@@ -554,7 +782,14 @@ def renew_slot(
         if not link:
             return Outcome(slot, False, "claude auth login did not produce an approval link")
 
-        argv = _browser_argv(browser, slot, link, claude_bin, allow_switch, mailboxes, google)
+        if dedicated is not None:
+            problem = dedicated.check(slot.email)
+            if problem:
+                return Outcome(slot, False, problem)
+            dedicated.note_start(slot.email)
+        argv = _browser_argv(
+            browser, slot, link, claude_bin, allow_switch, mailboxes, google, dedicated,
+        )
         if argv is None:
             say(f"Approve this link in a browser signed in to claude.ai as {slot.email}:")
             say(f"  {link}")
@@ -579,7 +814,8 @@ def renew_slot(
                 # The browser step ended; give the login a moment to catch the
                 # callback, then stop waiting on a link nobody will approve.
                 driver_done_at = driver_done_at or time.time()
-                if time.time() - driver_done_at > 20:
+                grace = 20
+                if time.time() - driver_done_at > grace:
                     break
             time.sleep(1)
 
@@ -758,6 +994,30 @@ def main(argv: list[str], prog: str = "cswap") -> int:
         ),
     )
     parser.add_argument(
+        "--profile-dir", default=os.environ.get("CSWAP_RENEW_PROFILE_DIR"), metavar="DIR",
+        help=(
+            "A folder holding one Chrome user-data folder per --profile-for account "
+            "(DIR/<email>), each kept signed in to claude.ai as that account. Renewing such an "
+            "account opens the approval link in its own Chrome, which claude.ai approves at "
+            "once: no browser driver, no switching, no emailed link. Default: "
+            "$CSWAP_RENEW_PROFILE_DIR"
+        ),
+    )
+    parser.add_argument(
+        "--profile-for", action="append", default=[], metavar="ACCOUNT",
+        help=(
+            "An account (email, or @domain) renewed in --profile-dir instead of the pinned "
+            "Chrome (repeatable). Also $CSWAP_RENEW_PROFILE_FOR, comma-separated"
+        ),
+    )
+    parser.add_argument(
+        "--open-profile", metavar="ACCOUNT",
+        help=(
+            "Open ACCOUNT's folder under --profile-dir in a normal Chrome window, to sign "
+            "claude.ai (and the Claude extension) in by hand, then exit"
+        ),
+    )
+    parser.add_argument(
         "--include-active", action="store_true",
         help=(
             "Also renew the active login. Skipped by default: the live session still holds "
@@ -779,8 +1039,26 @@ def main(argv: list[str], prog: str = "cswap") -> int:
     try:
         mailboxes = parse_mailboxes(args.mailbox, [*env_pairs, *args.mailbox_for])
         google = parse_google([os.environ.get("CSWAP_RENEW_GOOGLE_FOR", ""), *args.google_for])
+        in_profile = parse_google([os.environ.get("CSWAP_RENEW_PROFILE_FOR", ""), *args.profile_for])
     except ValueError as exc:
         parser.error(str(exc))
+
+    dedicated = None
+    if args.profile_dir:
+        dedicated = RenewBrowser(
+            Path(args.profile_dir), os.environ.get("CSWAP_RENEW_CHROME_APP", DEFAULT_CHROME_APP),
+        )
+    if args.open_profile:
+        if dedicated is None:
+            parser.error("--open-profile needs --profile-dir")
+        dedicated.open_for_sign_in(args.open_profile)
+        print(
+            f"Opened {dedicated.folder(args.open_profile)}. Sign claude.ai in as "
+            f"{args.open_profile}, then quit that Chrome."
+        )
+        return 0
+    if in_profile and dedicated is None:
+        parser.error("--profile-for needs --profile-dir")
 
     from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -832,6 +1110,27 @@ def main(argv: list[str], prog: str = "cswap") -> int:
         active_num = ""
 
     outcomes: list[Outcome] = []
+    try:
+        _renew_targets(
+            switcher, targets, args, active_num, now, say, mailboxes, google,
+            in_profile, dedicated, outcomes,
+        )
+    finally:
+        if dedicated is not None:
+            dedicated.stop()
+
+    # Only the pinned Chrome's claude.ai sign-in needs putting back.
+    pinned_used = any(not signs_in_with_google(in_profile, o.slot.email) for o in outcomes)
+    if pinned_used and args.browser == "claude" and args.allow_switch and args.home:
+        result = restore_home(switcher, args.home, mailboxes=mailboxes, google=google)
+        say(f"browser back on {args.home}: {result or 'no result reported'}")
+    return _report(switcher, outcomes, args, now)
+
+
+def _renew_targets(
+    switcher, targets, args, active_num, now, say, mailboxes, google, in_profile, dedicated,
+    outcomes,
+) -> None:
     for slot in targets:
         say(f"{slot.label}: sign-in {describe_end(slot.ends_at, now)}")
         if args.dry_run:
@@ -843,9 +1142,10 @@ def main(argv: list[str], prog: str = "cswap") -> int:
             ))
             say("  skipped: it is the active login (renews once another login is active)")
             continue
+        own = dedicated if signs_in_with_google(in_profile, slot.email) else None
         outcome = renew_slot(
             switcher, slot, browser=args.browser, allow_switch=args.allow_switch,
-            mailboxes=mailboxes, google=google,
+            mailboxes=mailboxes, google=google, dedicated=own,
             timeout_s=args.timeout, say=say,
         )
         outcomes.append(outcome)
@@ -854,10 +1154,8 @@ def main(argv: list[str], prog: str = "cswap") -> int:
         else:
             say(f"  not renewed: {outcome.detail}")
 
-    if outcomes and args.browser == "claude" and args.allow_switch and args.home:
-        result = restore_home(switcher, args.home, mailboxes=mailboxes, google=google)
-        say(f"browser back on {args.home}: {result or 'no result reported'}")
 
+def _report(switcher, outcomes, args, now) -> int:
     failed = [o for o in outcomes if not o.ok]
     if args.json:
         print(json.dumps({

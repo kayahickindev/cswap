@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 
 import pytest
@@ -135,20 +136,70 @@ def test_claude_prompt_signs_google_accounts_in_with_google_not_mail():
     slot = Slot("7", "hello@team.test", "Team", "o2", None)
     google = renew.parse_google(["@team.test"])
     prompt = renew.claude_prompt(slot, "https://example.test/a", True, None, google)
-    assert "Continue with Google" in prompt and "Click exactly hello@team.test" in prompt
+    assert "Continue with SSO" in prompt and "Click exactly hello@team.test" in prompt
     assert "secure link" not in prompt and "mail.google.com" not in prompt
     assert "needs-sign-in line" in prompt and "never type a password" in prompt
     other = Slot("3", "me@gmail.test", "", "", None)
     mail = renew.claude_prompt(other, "https://example.test/a", True, None, google)
-    assert "secure%20link%20to%20Claude" in mail and "Continue with Google" not in mail
+    assert "secure%20link%20to%20Claude" in mail and "Continue with SSO" not in mail
     stop = renew.claude_prompt(slot, "https://example.test/a", False, None, google)
-    assert "Continue with Google" not in stop
+    assert "Continue with SSO" not in stop
 
 
 def test_home_prompt_uses_google_for_google_accounts():
     google = renew.parse_google(["@team.test"])
     home = renew._home_prompt("kaya@team.test", None, google)
-    assert "Continue with Google" in home and "mail.google.com" not in home
+    assert "Continue with SSO" in home and "mail.google.com" not in home
     assert "RESULT: failed line" in home
     mail = renew._home_prompt("me@gmail.test", None, google)
-    assert "mail.google.com" in mail and "Continue with Google" not in mail
+    assert "mail.google.com" in mail and "Continue with SSO" not in mail
+
+
+def test_dedicated_accounts_open_the_link_in_their_own_chrome(tmp_path):
+    browser = renew.RenewBrowser(tmp_path, "Google Chrome")
+    slot = Slot("7", "Hello@Team.test", "Team", "o2", None)
+    argv = browser.open_argv(slot.email, "https://x.test/a")
+    assert argv[:3] == ["open", "-g", "-n"] and "-j" not in argv
+    assert "--disable-extensions" in argv and "--force-renderer-accessibility" in argv
+    assert f"--user-data-dir={tmp_path / 'hello@team.test'}" in argv
+    assert argv[-1] == "https://x.test/a"
+    step = renew._browser_argv("claude", slot, "https://x.test/a", "claude", True, None, None, browser)
+    assert "approve_in_own_chrome" in step[2]
+    assert step[3:] == [str(tmp_path), "Google Chrome", "Hello@Team.test", "https://x.test/a"]
+    manual = renew._browser_argv("manual", slot, "https://x.test/a", "claude", True, None, None, browser)
+    assert manual is None
+
+
+def test_approve_presses_only_for_the_signed_in_account(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        out = "other Signed in as someone@else.test" if argv[0] == "osascript" else ""
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(renew.subprocess, "run", fake_run)
+    monkeypatch.setattr(renew.time, "sleep", lambda s: None)
+    monkeypatch.setattr(renew.RenewBrowser, "_main_pids", lambda self, folder: [42])
+    assert renew.approve_in_own_chrome(str(tmp_path), "Google Chrome", "a@team.test", "https://x") == 1
+    assert calls[0][0] == "open" and calls[1][-2:] == ["42", "a@team.test"]
+
+
+def test_dedicated_account_needs_its_folder(tmp_path):
+    browser = renew.RenewBrowser(tmp_path)
+    assert "--open-profile a@team.test" in browser.check("a@team.test")
+    (tmp_path / "a@team.test").mkdir()
+    assert browser.check("A@team.test") is None
+
+
+def test_stop_closes_only_browsers_this_run_started(tmp_path, monkeypatch):
+    browser = renew.RenewBrowser(tmp_path)
+    running = {tmp_path / "up@team.test": [11]}
+    monkeypatch.setattr(browser, "_main_pids", lambda folder: running.get(folder, []))
+    browser.note_start("up@team.test")
+    browser.note_start("down@team.test")
+    running[tmp_path / "down@team.test"] = [22]
+    killed = []
+    monkeypatch.setattr(renew.os, "kill", lambda pid, sig: killed.append(pid))
+    browser.stop()
+    assert killed == [22]
