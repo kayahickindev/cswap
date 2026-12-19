@@ -451,6 +451,7 @@ function run(argv) {
   if (m[1].toLowerCase() !== email) return 'other ' + m[1];
   const b = buttons.find(x => x[0] === 'Authorize');
   if (!b) return 'wait';
+  if (argv[2] === 'hold') return 'pressed';
   return $.AXUIElementPerformAction(b[1], $('AXPress')) === 0 ? 'pressed' : 'wait';
 }
 """
@@ -561,6 +562,7 @@ def approve_in_own_chrome(user_data_dir: str, app: str, email: str, url: str) ->
     subprocess.run(browser.open_argv(email, url), capture_output=True, check=False)
     deadline = time.time() + APPROVE_WAIT_S
     last = ""
+    pressed_at = 0.0
     while time.time() < deadline:
         time.sleep(2)
         pids = browser._main_pids(browser.folder(email))
@@ -568,17 +570,28 @@ def approve_in_own_chrome(user_data_dir: str, app: str, email: str, url: str) ->
             continue
         try:
             last = subprocess.run(
-                ["osascript", "-l", "JavaScript", "-e", _AX_APPROVE_JS, str(pids[0]), email],
+                [
+                    "osascript", "-l", "JavaScript", "-e", _AX_APPROVE_JS, str(pids[0]), email,
+                    "hold" if pressed_at and time.time() - pressed_at < 10 else "press",
+                ],
                 capture_output=True, text=True, timeout=30, check=False,
             ).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             continue
-        if last in ("pressed", "done"):
+        if last == "done":
             print("RESULT: ok", flush=True)
             return 0
+        if last == "pressed":
+            # Wait for the success page; press again only if the button is
+            # still there well after the first press (a cold page can drop it).
+            pressed_at = pressed_at or time.time()
+            continue
         if last.startswith("other"):
             print(f"RESULT: needs-sign-in {last[6:]}", flush=True)
             return 1
+    if pressed_at:
+        print(f"RESULT: failed pressed Authorize for {email} but no success page ({last})")
+        return 1
     print(f"RESULT: failed the approval page never showed Authorize for {email} ({last or 'no page'})")
     return 1
 
