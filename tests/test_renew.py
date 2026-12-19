@@ -182,7 +182,24 @@ def test_approve_presses_only_for_the_signed_in_account(tmp_path, monkeypatch):
     monkeypatch.setattr(renew.time, "sleep", lambda s: None)
     monkeypatch.setattr(renew.RenewBrowser, "_main_pids", lambda self, folder: [42])
     assert renew.approve_in_own_chrome(str(tmp_path), "Google Chrome", "a@team.test", "https://x") == 1
-    assert calls[0][0] == "open" and calls[1][-2:] == ["42", "a@team.test"]
+    assert calls[0][0] == "open" and calls[1][-3:] == ["42", "a@team.test", "press"]
+
+
+def test_approve_waits_for_the_success_page_after_pressing(tmp_path, monkeypatch):
+    replies = iter(["pressed", "pressed", "done"])
+    sent = []
+
+    def fake_run(argv, **kwargs):
+        if argv[0] != "osascript":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        sent.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, next(replies), "")
+
+    monkeypatch.setattr(renew.subprocess, "run", fake_run)
+    monkeypatch.setattr(renew.time, "sleep", lambda s: None)
+    monkeypatch.setattr(renew.RenewBrowser, "_main_pids", lambda self, folder: [42])
+    assert renew.approve_in_own_chrome(str(tmp_path), "Google Chrome", "a@team.test", "https://x") == 0
+    assert sent[0] == "press" and sent[1] == "hold"
 
 
 def test_dedicated_account_needs_its_folder(tmp_path):
