@@ -105,6 +105,23 @@ here on. If no message arrives, close your tabs and end with the \
 needs-sign-in line.
    d. Continue at step 3. The footer must now say {email}."""
 
+_GOOGLE_STEPS = """\
+On the "Log in" page click "Continue with Google". If the page instead \
+asks for single sign-on, make sure the email field holds {email} and click \
+"Continue with SSO". Google then shows "Choose an account", in this tab or a \
+new one. Click exactly {email}. If {email} is not listed, or Google asks for a \
+password, a passkey, a code or any other proof, do not continue: close your \
+tabs and end with the {fail_line} line. If Google asks to confirm signing in \
+to Claude, click Continue. Wait until claude.ai shows you signed in."""
+
+_OTHER_SWITCH_GOOGLE = """\
+sign this browser in to claude.ai as {email} with Google:
+   a. If the footer names another account, click "Switch account". You land \
+on a "Log in" page.
+   b. {google_steps}
+   c. Open the link from step 1 again in your tab and continue at step 3. The \
+footer must now say {email}."""
+
 _HOME_PROMPT = """\
 Make sure the user's Chrome is signed in to claude.ai as {email}. Use only \
 the browser tools. Work in tabs that you open yourself and never touch any \
@@ -117,6 +134,61 @@ other tab.
 {email} and click "Continue with email".
 4. {mail_steps}
 5. Check claude.ai now shows {email}, then close every tab you opened or that \
+opened from your clicks.
+
+Rules: never type a password and do nothing outside these steps.
+
+End your reply with exactly one line:
+RESULT: ok
+RESULT: failed <one short reason>
+"""
+
+
+def _home_prompt(email: str, mailboxes: dict[str, str] | None, google: frozenset[str] | None) -> str:
+    if signs_in_with_google(google, email):
+        sign_in = "Otherwise log out from that account menu. " + _GOOGLE_STEPS.format(
+            email=email, fail_line="RESULT: failed",
+        )
+        return _HOME_PROMPT_GOOGLE.format(email=email, sign_in=sign_in)
+    return _HOME_PROMPT.format(
+        email=email,
+        mail_steps=_MAIL_STEPS.format(mail_url=_mail_url(email, mailbox_for(mailboxes, email))),
+    )
+
+
+def parse_google(entries: list[str]) -> frozenset[str]:
+    """Accounts that sign in to claude.ai with Google: emails, or ``@domain``
+    for every account on a domain. Entries may be comma-separated."""
+    out: set[str] = set()
+    for entry in entries:
+        for part in entry.split(","):
+            part = part.strip().lower()
+            if not part:
+                continue
+            if "@" not in part:
+                raise ValueError(f"expected an email or @domain, got {part!r}")
+            out.add(part)
+    return frozenset(out)
+
+
+def signs_in_with_google(google: frozenset[str] | None, email: str) -> bool:
+    if not google:
+        return False
+    email = email.strip().lower()
+    _, _, domain = email.partition("@")
+    return email in google or (bool(domain) and f"@{domain}" in google)
+
+
+_HOME_PROMPT_GOOGLE = """\
+Make sure the user's Chrome is signed in to claude.ai as {email}. Use only \
+the browser tools. Work in tabs that you open yourself and never touch any \
+other tab.
+
+1. Open https://claude.ai in a new tab and read which account is signed in \
+(the account menu in the bottom left corner shows the email).
+2. If it is {email}, close your tab and end with: RESULT: ok
+3. {sign_in}
+4. Check claude.ai now shows {email}, then close every tab you opened or that \
 opened from your clicks.
 
 Rules: never type a password and do nothing outside these steps.
@@ -300,8 +372,14 @@ def _org_label(slot: Slot) -> str:
 
 def claude_prompt(
     slot: Slot, url: str, allow_switch: bool, mailboxes: dict[str, str] | None = None,
+    google: frozenset[str] | None = None,
 ) -> str:
-    if allow_switch:
+    if allow_switch and signs_in_with_google(google, slot.email):
+        other = _OTHER_SWITCH_GOOGLE.format(
+            email=slot.email,
+            google_steps=_GOOGLE_STEPS.format(email=slot.email, fail_line="needs-sign-in"),
+        )
+    elif allow_switch:
         mail = _MAIL_STEPS.format(
             mail_url=_mail_url(slot.email, mailbox_for(mailboxes, slot.email)),
         )
@@ -315,13 +393,13 @@ def claude_prompt(
 
 def _browser_argv(
     browser: str, slot: Slot, url: str, claude_bin: str, allow_switch: bool,
-    mailboxes: dict[str, str] | None = None,
+    mailboxes: dict[str, str] | None = None, google: frozenset[str] | None = None,
 ) -> list[str] | None:
     """Command that approves the link, or None for by-hand mode."""
     if not browser or browser == "manual":
         return None
     if browser == "claude":
-        return _claude_argv(claude_bin, claude_prompt(slot, url, allow_switch, mailboxes))
+        return _claude_argv(claude_bin, claude_prompt(slot, url, allow_switch, mailboxes, google))
     return shlex.split(browser)
 
 
@@ -351,15 +429,12 @@ def _keep_log(switcher, source: Path, name: str) -> None:
 
 def restore_home(
     switcher, email: str, *, timeout_s: float = 420.0, claude_bin: str | None = None,
-    mailboxes: dict[str, str] | None = None,
+    mailboxes: dict[str, str] | None = None, google: frozenset[str] | None = None,
 ) -> str:
     """Sign the browser's claude.ai back in as ``email`` after renewals that
     switched it. Returns the browser step's RESULT line ('' when it left none)."""
     claude_bin = claude_bin or shutil.which("claude") or "claude"
-    prompt = _HOME_PROMPT.format(
-        email=email,
-        mail_steps=_MAIL_STEPS.format(mail_url=_mail_url(email, mailbox_for(mailboxes, email))),
-    )
+    prompt = _home_prompt(email, mailboxes, google)
     work = Path(tempfile.mkdtemp(prefix="cswap-renew-home-"))
     log = work / "browser.log"
     try:
@@ -434,6 +509,7 @@ def renew_slot(
     browser: str = "manual",
     allow_switch: bool = False,
     mailboxes: dict[str, str] | None = None,
+    google: frozenset[str] | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     say=print,
     claude_bin: str | None = None,
@@ -478,7 +554,7 @@ def renew_slot(
         if not link:
             return Outcome(slot, False, "claude auth login did not produce an approval link")
 
-        argv = _browser_argv(browser, slot, link, claude_bin, allow_switch, mailboxes)
+        argv = _browser_argv(browser, slot, link, claude_bin, allow_switch, mailboxes, google)
         if argv is None:
             say(f"Approve this link in a browser signed in to claude.ai as {slot.email}:")
             say(f"  {link}")
@@ -648,7 +724,8 @@ def main(argv: list[str], prog: str = "cswap") -> int:
         help=(
             "With --browser claude: when the browser is signed in to claude.ai as another "
             "account, sign it in as the slot's account with an emailed link (read from "
-            "Gmail in that browser) and switch back afterwards"
+            "Gmail in that browser), or with Google for --google-for accounts, and switch "
+            "back afterwards"
         ),
     )
     parser.add_argument(
@@ -673,6 +750,14 @@ def main(argv: list[str], prog: str = "cswap") -> int:
         ),
     )
     parser.add_argument(
+        "--google-for", action="append", default=[], metavar="ACCOUNT",
+        help=(
+            "With --allow-switch: an account (email, or @domain for a whole domain) that "
+            "signs in to claude.ai with Google, picked from the browser's Google accounts, "
+            "instead of an emailed link (repeatable). Also $CSWAP_RENEW_GOOGLE_FOR, comma-separated"
+        ),
+    )
+    parser.add_argument(
         "--include-active", action="store_true",
         help=(
             "Also renew the active login. Skipped by default: the live session still holds "
@@ -693,6 +778,7 @@ def main(argv: list[str], prog: str = "cswap") -> int:
     env_pairs = [p for p in os.environ.get("CSWAP_RENEW_MAILBOX_FOR", "").split(",") if p.strip()]
     try:
         mailboxes = parse_mailboxes(args.mailbox, [*env_pairs, *args.mailbox_for])
+        google = parse_google([os.environ.get("CSWAP_RENEW_GOOGLE_FOR", ""), *args.google_for])
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -759,7 +845,7 @@ def main(argv: list[str], prog: str = "cswap") -> int:
             continue
         outcome = renew_slot(
             switcher, slot, browser=args.browser, allow_switch=args.allow_switch,
-            mailboxes=mailboxes,
+            mailboxes=mailboxes, google=google,
             timeout_s=args.timeout, say=say,
         )
         outcomes.append(outcome)
@@ -769,7 +855,7 @@ def main(argv: list[str], prog: str = "cswap") -> int:
             say(f"  not renewed: {outcome.detail}")
 
     if outcomes and args.browser == "claude" and args.allow_switch and args.home:
-        result = restore_home(switcher, args.home, mailboxes=mailboxes)
+        result = restore_home(switcher, args.home, mailboxes=mailboxes, google=google)
         say(f"browser back on {args.home}: {result or 'no result reported'}")
 
     failed = [o for o in outcomes if not o.ok]

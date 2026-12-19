@@ -119,3 +119,36 @@ def test_mailbox_routing_picks_the_gmail_account_per_login():
     assert "to%3Ame%40gmail.com" in url
     with pytest.raises(ValueError):
         renew.parse_mailboxes(None, ["no-equals-sign"])
+
+
+def test_google_accounts_parse_emails_and_domains():
+    google = renew.parse_google(["Ops@Team.test, @corp.test", ""])
+    assert renew.signs_in_with_google(google, "ops@team.test")
+    assert renew.signs_in_with_google(google, "Anyone@Corp.test")
+    assert not renew.signs_in_with_google(google, "other@team.test")
+    assert not renew.signs_in_with_google(frozenset(), "ops@team.test")
+    with pytest.raises(ValueError):
+        renew.parse_google(["no-at-sign"])
+
+
+def test_claude_prompt_signs_google_accounts_in_with_google_not_mail():
+    slot = Slot("7", "hello@team.test", "Team", "o2", None)
+    google = renew.parse_google(["@team.test"])
+    prompt = renew.claude_prompt(slot, "https://example.test/a", True, None, google)
+    assert "Continue with Google" in prompt and "Click exactly hello@team.test" in prompt
+    assert "secure link" not in prompt and "mail.google.com" not in prompt
+    assert "needs-sign-in line" in prompt and "never type a password" in prompt
+    other = Slot("3", "me@gmail.test", "", "", None)
+    mail = renew.claude_prompt(other, "https://example.test/a", True, None, google)
+    assert "secure%20link%20to%20Claude" in mail and "Continue with Google" not in mail
+    stop = renew.claude_prompt(slot, "https://example.test/a", False, None, google)
+    assert "Continue with Google" not in stop
+
+
+def test_home_prompt_uses_google_for_google_accounts():
+    google = renew.parse_google(["@team.test"])
+    home = renew._home_prompt("kaya@team.test", None, google)
+    assert "Continue with Google" in home and "mail.google.com" not in home
+    assert "RESULT: failed line" in home
+    mail = renew._home_prompt("me@gmail.test", None, google)
+    assert "mail.google.com" in mail and "Continue with Google" not in mail
