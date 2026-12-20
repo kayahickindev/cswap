@@ -340,12 +340,16 @@ def describe_end(ends_at: float | None, now: float) -> str:
 
 
 def slots(switcher) -> list[Slot]:
-    """Every managed slot with its login end date."""
+    """Eligible managed slots. Exclude the pinned business org before any login reads."""
+    from claude_swap.profiles import reserved
+
     data = switcher._get_sequence_data_migrated() or {}
     out: list[Slot] = []
     accounts = data.get("accounts", {})
     for num in sorted(accounts, key=lambda n: (not str(n).isdigit(), int(n) if str(n).isdigit() else 0)):
         account = accounts[num]
+        if reserved(account.get("organizationUuid", "")):
+            continue
         email = account.get("email", "")
         try:
             creds = switcher.read_account_credentials(str(num), email)

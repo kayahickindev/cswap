@@ -16,9 +16,31 @@ uv tool install --force "claude-swap[menubar] @ git+https://github.com/kayahicki
 
 ### Fork features
 
+- [Personal and business profiles](#personal-and-business-profiles) keep two native Claude Code sign-ins and histories separate.
 - [Automatic switching](#automatic-switching) accounts for refusals, recent usage and manual choices. [Herdr](https://herdr.dev) can resume stalled sessions. `best` is the default. Opt into `consume-first` for upcoming resets or `tiered` for model limits. `weeklyBurnPctPerHour` defaults to 5 percentage points per active hour.
 - [Chrome](#keep-chrome-connected-when-the-account-changes) keeps a separate sign-in across switches.
 - [Desktop on macOS](#make-the-claude-desktop-app-follow-macos) can follow the active account. This is experimental, with automated tests only.
+
+### Personal and business profiles
+
+Use these commands for one person's Pro or Max subscription and their own Team Premium seat. First bind each profile to its exact email and Claude organization UUID. The organizations must differ even if you use the same address. Use the values from your account settings or the email and orgId shown by [Claude Code's local identity check](https://code.claude.com/docs/en/cli-reference). Keep those values private.
+
+```bash
+cswap personal init --email "$PERSONAL_EMAIL" --org "$PERSONAL_ORG"
+cswap business init --email "$WORK_EMAIL" --org "$WORK_ORG"
+cswap personal login
+cswap business login
+cswap personal status
+cswap business status
+```
+
+Then type `cswap personal` or `cswap business` from the folder you want to use. Each command opens a new interactive session after checking the account, native sign-in method, directory, organization and subscription. Business requires an explicit Premium tier in local status. Missing or unfamiliar status, mismatched identity and inherited API credentials cannot supply a fallback. No session is imported and no chat opens during login or status checks.
+
+Each profile has its own [Claude Code configuration directory](https://code.claude.com/docs/en/authentication) under `~/.cswap-profiles/`. Identity files contain just the email and organization. Claude Code controls its own sign-in. Keep this folder private. Repeating init with the same values is safe. It refuses to replace an existing identity.
+
+Binding business reserves that organization from the default switch, session and renewal commands. The switcher also excludes unclassified slots while the binding exists. Before upgrading, disable existing work slots in any older switcher still running. Close older sessions normally. This feature cannot revoke access, clear previously shared history or change a running process. Plain `claude`, Desktop, direct account management and Codex are separate.
+
+The check is local and takes place at launch. It does not confirm server-side access, prevent a later in-app account change or isolate files in your working directory. Use separate working folders and close the session before changing accounts. These commands use the profile's own settings with managed policy and strict MCP configuration. They do not carry over default or project settings, extensions or arbitrary launch flags. Use the organization's required managed environment for restricted data.
 
 ### Banked resets
 

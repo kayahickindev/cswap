@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, profiles
 
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -936,7 +936,7 @@ class ClaudeAccountSwitcher:
         """
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
-        if not record:
+        if not record or profiles.reserved(record.get("organizationUuid", "")):
             return False
         email = record.get("email", "")
         if not self._read_account_credentials(str(account_num), email):
@@ -977,6 +977,7 @@ class ClaudeAccountSwitcher:
         record = data.get("accounts", {}).get(account_num)
         if not record:
             raise AccountNotFoundError(f"Account-{account_num} does not exist")
+        profiles.guard(record.get("organizationUuid", ""))
         return (
             account_num,
             record.get("email", ""),
@@ -1854,7 +1855,9 @@ class ClaudeAccountSwitcher:
     def _disabled_from_data(data: dict, account_num: str) -> bool:
         """Whether a slot is flagged out of rotation in already-loaded data."""
         record = data.get("accounts", {}).get(str(account_num))
-        return bool(record and record.get("disabled"))
+        return bool(record and (
+            record.get("disabled") or profiles.reserved(record.get("organizationUuid", ""))
+        ))
 
     def is_account_disabled(self, account_num: str) -> bool:
         """Whether a slot is currently held out of rotation."""
@@ -4093,6 +4096,8 @@ class ClaudeAccountSwitcher:
             email = account.get("email", "unknown")
             org_name = account.get("organizationName", "") or ""
             org_uuid = account.get("organizationUuid", "") or ""
+            if profiles.reserved(org_uuid):
+                continue
             alias = account.get("alias", "") or ""
             is_active = str(num) == active_num
 
@@ -6827,6 +6832,7 @@ class ClaudeAccountSwitcher:
         # the backup is a consumed generation either way.
         pre_data = self._get_sequence_data() or {}
         pre_account = pre_data.get("accounts", {}).get(target_account, {})
+        profiles.guard(pre_account.get("organizationUuid", ""))
         pre_email = pre_account.get("email", "")
         if pre_email:
             pre_org = pre_account.get("organizationUuid", "") or ""
@@ -6914,6 +6920,7 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data()
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
+            profiles.guard(data["accounts"][target_account].get("organizationUuid", ""))
             target_email = data["accounts"][target_account]["email"]
             to_ref = account_ref(int(target_account), target_email)
             current_identity = self._get_current_account()

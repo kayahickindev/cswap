@@ -1349,8 +1349,15 @@ def _menubar_service(args) -> int:
 def main() -> None:
     """Main entry point for the CLI."""
     force_utf8_output()
-    _use_native_tls()
     argv = sys.argv[1:]
+    from claude_swap import profiles
+
+    if os.environ.get(profiles.MARKER) and argv[:1] != ["codex"]:
+        print("Leave the isolated Claude profile before using cswap.", file=sys.stderr)
+        sys.exit(1)
+    if argv and argv[0] in profiles.NAMES:
+        sys.exit(profiles.main(argv, _prog_name()))
+    _use_native_tls()
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -1422,6 +1429,8 @@ def main() -> None:
 
 Commands:
   %(prog)s help                       show this help
+  %(prog)s personal [status|login]    open or verify an isolated Pro or Max profile
+  %(prog)s business [status|login]    open or verify a named Team Premium profile
   %(prog)s list                       list managed accounts
   %(prog)s status                     show current account
   %(prog)s switch                     rotate to the next account
