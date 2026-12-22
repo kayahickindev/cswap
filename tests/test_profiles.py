@@ -207,7 +207,7 @@ def test_isolation_covers_rotation_explicit_switch_session_and_renewal(bound):
     switcher.read_account_credentials.assert_called_once_with("2", ADDRESS)
 
 
-def test_include_business_lists_the_slot_but_nothing_can_switch_to_it(bound):
+def test_include_business_lists_the_slot_and_only_the_opt_in_moves_there(bound):
     data = {"accounts": {"1": {"organizationUuid": WORK, "email": ADDRESS},
                          "2": {"organizationUuid": HOME, "email": ADDRESS}}, "sequence": [1, 2]}
     switcher = Mock()
@@ -227,16 +227,17 @@ def test_include_business_lists_the_slot_but_nothing_can_switch_to_it(bound):
     assert [row[0] for row in info] == [1, 2]
     payload = ClaudeAccountSwitcher._build_list_payload(switcher, info, {"1": entry, "2": entry})
     work, personal = payload["accounts"]
-    assert work["switchable"] is False and work["disabled"] is True
-    assert "switchable" not in personal and "disabled" not in personal
+    assert work["switchArgs"] == ["switch", "1", "--include-business", "--json"]
+    assert work["disabled"] is True
+    assert "switchArgs" not in personal and "disabled" not in personal
     assert not ClaudeAccountSwitcher._account_is_switchable(switcher, "1")
     with pytest.raises(ConfigError):
         ClaudeAccountSwitcher._perform_switch(switcher, "1", force_activate=True)
 
 
-def test_include_business_is_a_list_option_only(monkeypatch, capsys):
+def test_include_business_needs_a_list_or_a_named_target(monkeypatch, capsys):
     monkeypatch.setattr(cli.sys, "argv", ["cswap", "switch", "--include-business"])
     with pytest.raises(SystemExit) as result:
         cli.main()
     assert result.value.code == 2
-    assert "only be used with 'list'" in capsys.readouterr().err
+    assert "only be used with 'list' or 'switch <num|email>'" in capsys.readouterr().err

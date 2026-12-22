@@ -8607,3 +8607,65 @@ def test_stall_alert_text_is_plain_and_alternates():
     assert "turning them away" in other
     for msg in (model, other):
         assert len(msg) < 190 and "http" not in msg and "/" not in msg
+
+
+class TestPinnedBusinessOrg:
+    """An explicit switch reaches a business slot and holds; rotation leaves
+    it when it runs out and never picks one."""
+
+    WORK = "12345678-0000-4000-8000-000000000001"
+    HOME = "12345678-0000-4000-8000-000000000002"
+
+    @pytest.fixture
+    def h(self, temp_home, monkeypatch) -> EngineHarness:
+        from claude_swap import desktop, profiles
+
+        monkeypatch.setattr(profiles, "root", lambda: temp_home / "pins")
+        monkeypatch.setattr(desktop, "follow_active", lambda *a, **k: None)
+        profiles.init("business", "b@example.com", self.WORK)
+        h = EngineHarness(temp_home, strategy="tiered")
+        orgs = {1: self.HOME, 2: self.WORK, 3: self.HOME, 4: self.WORK}
+        for num, org in orgs.items():
+            email = f"{'abcd'[num - 1]}@example.com"
+            h.seed(num, email)
+            h.switcher._write_account_config(str(num), email, json.dumps({
+                "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}",
+                                 "organizationUuid": org},
+            }))
+        data = h.switcher._get_sequence_data()
+        for num, org in orgs.items():
+            data["accounts"][str(num)]["organizationUuid"] = org
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        h.make_live("a@example.com", 1)
+        live = json.loads((temp_home / ".claude.json").read_text())
+        live["oauthAccount"]["organizationUuid"] = self.HOME
+        (temp_home / ".claude.json").write_text(json.dumps(live))
+        return h
+
+    def test_explicit_switch_holds_then_rotation_returns_to_a_personal_slot(self, h):
+        from claude_swap.exceptions import ConfigError
+
+        with pytest.raises(ConfigError, match="--include-business"):
+            h.switcher.manual_switch_to("2", json_output=True)
+        assert h.active_number() == 1
+
+        result = h.switcher.manual_switch_to(
+            "2", json_output=True, include_business=True
+        )
+        assert result["switched"] is True and h.active_number() == 2
+        # The scheduler reads the live business slot, not the other one.
+        assert [row[0] for row in h.switcher._build_accounts_info()] == [1, 2, 3]
+
+        room = {"1": _usage(10), "3": _usage(20)}
+        assert h.tick_with_usage({**room, "2": _usage(60)}) is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+        assert h.tick_with_usage({**room, "2": _usage(100)}) is TickOutcome.SWITCHED
+        assert h.active_number() in (1, 3)
+
+    def test_rotation_never_picks_a_business_slot(self, h):
+        assert h.switcher.switchable_account_numbers() == ["1", "3"]
+        outcome = h.tick_with_usage({
+            "1": _usage(100), "2": _usage(0), "3": _usage(100), "4": _usage(0),
+        })
+        assert outcome is not TickOutcome.SWITCHED
+        assert h.active_number() == 1
