@@ -4069,8 +4069,14 @@ class ClaudeAccountSwitcher:
 
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
 
-    def _build_accounts_info(self) -> list[tuple[int, str, str, str, bool, str, str]]:
+    def _build_accounts_info(
+        self, *, include_business: bool = False
+    ) -> list[tuple[int, str, str, str, bool, str, str]]:
         """Build per-account (num, email, org_name, org_uuid, is_active, creds, alias).
+
+        The pinned business org is left out before any login read. Only a
+        display that asked for it (``list --include-business``) passes
+        ``include_business``; switch and rotation callers never do.
 
         Shared by list_accounts and the usage-aware switch helpers so the active
         slot is detected and credentials are read in exactly one place. The
@@ -4096,7 +4102,7 @@ class ClaudeAccountSwitcher:
             email = account.get("email", "unknown")
             org_name = account.get("organizationName", "") or ""
             org_uuid = account.get("organizationUuid", "") or ""
-            if profiles.reserved(org_uuid):
+            if not include_business and profiles.reserved(org_uuid):
                 continue
             alias = account.get("alias", "") or ""
             is_active = str(num) == active_num
@@ -5562,6 +5568,10 @@ class ClaudeAccountSwitcher:
                     login_expires_at=oauth.login_expires_at_iso(creds),
                 )
             )
+            # Additive: a business slot is listed for display and every switch
+            # path refuses it, so a dashboard must not offer the button.
+            if profiles.reserved(org_uuid):
+                accounts[-1]["switchable"] = False
         payload = {
             "schemaVersion": SCHEMA_VERSION,
             "activeAccountNumber": active_num,
@@ -5585,6 +5595,7 @@ class ClaudeAccountSwitcher:
         show_token_status: bool = False,
         json_output: bool = False,
         fetch: set[str] | None = None,
+        include_business: bool = False,
     ) -> dict | None:
         """List all managed accounts.
 
@@ -5594,6 +5605,9 @@ class ClaudeAccountSwitcher:
         ``fetch`` restricts which accounts *may* be fetched this pass (the TUI
         watch view's adaptive set); ``None`` — the CLI default — leaves every
         stale account eligible.
+
+        ``include_business`` also shows slots in the pinned business org, for
+        display only: they stay out of switching, rotation and renewal.
         """
         if not self.sequence_file.exists():
             # JSON mode must never prompt — emit an empty list instead of the
@@ -5608,7 +5622,7 @@ class ClaudeAccountSwitcher:
             self._first_run_setup()
             return None
 
-        accounts_info = self._build_accounts_info()
+        accounts_info = self._build_accounts_info(include_business=include_business)
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
 
         if json_output:

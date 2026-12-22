@@ -1510,6 +1510,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ),
     )
     parser.add_argument(
+        "--include-business",
+        action="store_true",
+        help=(
+            "Also show slots in the pinned business organization (use with "
+            "'list'). Display only: they stay out of switching and renewal"
+        ),
+    )
+    parser.add_argument(
         "--strategy",
         choices=["best", "next-available"],
         metavar="{best,next-available}",
@@ -1725,6 +1733,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.token_status and not args.list:
         parser.error("--token-status can only be used with 'list'")
 
+    if args.include_business and not args.list:
+        parser.error("--include-business can only be used with 'list'")
+
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
         parser.error("--json can only be used with 'list', 'status', or 'switch'")
 
@@ -1821,6 +1832,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             payload = switcher.list_accounts(
                 show_token_status=args.token_status,
                 json_output=args.json,
+                **({"include_business": True} if args.include_business else {}),
             )
             if args.json and isinstance(payload, dict):
                 from claude_swap import renew

@@ -205,3 +205,38 @@ def test_isolation_covers_rotation_explicit_switch_session_and_renewal(bound):
     switcher._adopt_session_credential.assert_not_called()
     assert [slot.num for slot in renew.slots(switcher)] == ["2"]
     switcher.read_account_credentials.assert_called_once_with("2", ADDRESS)
+
+
+def test_include_business_lists_the_slot_but_nothing_can_switch_to_it(bound):
+    data = {"accounts": {"1": {"organizationUuid": WORK, "email": ADDRESS},
+                         "2": {"organizationUuid": HOME, "email": ADDRESS}}, "sequence": [1, 2]}
+    switcher = Mock()
+    switcher._get_sequence_data.return_value = data
+    switcher._get_sequence_data_migrated.return_value = data
+    switcher._get_current_account.return_value = None
+    switcher._read_account_credentials.return_value = ""
+    switcher._disabled_from_data = ClaudeAccountSwitcher._disabled_from_data
+    switcher._duplicate_account_warnings.return_value = []
+    switcher._lockstep_usage_warnings.return_value = []
+    switcher._store._list_unclaimed_credentials.return_value = {}
+    entry = Mock(fetched_at=None, age_s=None, last_good=None, last_error=None)
+    entry.decision_value.return_value = None
+    entry.in_backoff.return_value = False
+
+    info = ClaudeAccountSwitcher._build_accounts_info(switcher, include_business=True)
+    assert [row[0] for row in info] == [1, 2]
+    payload = ClaudeAccountSwitcher._build_list_payload(switcher, info, {"1": entry, "2": entry})
+    work, personal = payload["accounts"]
+    assert work["switchable"] is False and work["disabled"] is True
+    assert "switchable" not in personal and "disabled" not in personal
+    assert not ClaudeAccountSwitcher._account_is_switchable(switcher, "1")
+    with pytest.raises(ConfigError):
+        ClaudeAccountSwitcher._perform_switch(switcher, "1", force_activate=True)
+
+
+def test_include_business_is_a_list_option_only(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "argv", ["cswap", "switch", "--include-business"])
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 2
+    assert "only be used with 'list'" in capsys.readouterr().err
