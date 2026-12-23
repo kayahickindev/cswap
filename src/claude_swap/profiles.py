@@ -111,7 +111,8 @@ def guard(org: str) -> None:
     if reserved(org):
         raise ConfigError(
             "Business organization or unverified identity. Use 'cswap business status' "
-            "and check your profile before continuing."
+            "and check your profile before continuing. To move the default login "
+            "there on purpose, run 'cswap switch <num> --include-business'."
         )
 
 

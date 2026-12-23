@@ -4069,8 +4069,15 @@ class ClaudeAccountSwitcher:
 
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
 
-    def _build_accounts_info(self) -> list[tuple[int, str, str, str, bool, str, str]]:
+    def _build_accounts_info(
+        self, *, include_business: bool = False
+    ) -> list[tuple[int, str, str, str, bool, str, str]]:
         """Build per-account (num, email, org_name, org_uuid, is_active, creds, alias).
+
+        The pinned business org is left out before any login read, unless the
+        caller asked to show it (``list --include-business``) or one of its
+        slots is the live login after an explicit switch. The scheduler must be
+        able to read the live slot, or it takes the pick for a broken login.
 
         Shared by list_accounts and the usage-aware switch helpers so the active
         slot is detected and credentials are read in exactly one place. The
@@ -4096,10 +4103,10 @@ class ClaudeAccountSwitcher:
             email = account.get("email", "unknown")
             org_name = account.get("organizationName", "") or ""
             org_uuid = account.get("organizationUuid", "") or ""
-            if profiles.reserved(org_uuid):
+            is_active = str(num) == active_num
+            if not (include_business or is_active) and profiles.reserved(org_uuid):
                 continue
             alias = account.get("alias", "") or ""
-            is_active = str(num) == active_num
 
             if is_active:
                 active = self._read_active_credentials()
@@ -5562,6 +5569,12 @@ class ClaudeAccountSwitcher:
                     login_expires_at=oauth.login_expires_at_iso(creds),
                 )
             )
+            # Additive: a business slot moves only by the explicit opt-in, so
+            # hand a dashboard the exact arguments for its button.
+            if profiles.reserved(org_uuid):
+                accounts[-1]["switchArgs"] = [
+                    "switch", str(num), "--include-business", "--json"
+                ]
         payload = {
             "schemaVersion": SCHEMA_VERSION,
             "activeAccountNumber": active_num,
@@ -5585,6 +5598,7 @@ class ClaudeAccountSwitcher:
         show_token_status: bool = False,
         json_output: bool = False,
         fetch: set[str] | None = None,
+        include_business: bool = False,
     ) -> dict | None:
         """List all managed accounts.
 
@@ -5594,6 +5608,9 @@ class ClaudeAccountSwitcher:
         ``fetch`` restricts which accounts *may* be fetched this pass (the TUI
         watch view's adaptive set); ``None`` — the CLI default — leaves every
         stale account eligible.
+
+        ``include_business`` also shows slots in the pinned business org.
+        Listing them changes nothing about rotation or renewal.
         """
         if not self.sequence_file.exists():
             # JSON mode must never prompt — emit an empty list instead of the
@@ -5608,7 +5625,7 @@ class ClaudeAccountSwitcher:
             self._first_run_setup()
             return None
 
-        accounts_info = self._build_accounts_info()
+        accounts_info = self._build_accounts_info(include_business=include_business)
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
 
         if json_output:
@@ -6284,7 +6301,8 @@ class ClaudeAccountSwitcher:
         )
 
     def manual_switch_to(
-        self, identifier: str, json_output: bool = False, force: bool = False
+        self, identifier: str, json_output: bool = False, force: bool = False,
+        include_business: bool = False,
     ) -> dict | None:
         """Select one account and temporarily override autoswitch."""
         from claude_swap import desktop
@@ -6296,6 +6314,7 @@ class ClaudeAccountSwitcher:
                 identifier,
                 json_output=json_output,
                 force=force,
+                include_business=include_business,
             ),
         )
         followed = desktop.follow_active(self, allow_restart=True)
@@ -6307,9 +6326,14 @@ class ClaudeAccountSwitcher:
         return result
 
     def switch_to(
-        self, identifier: str, json_output: bool = False, force: bool = False
+        self, identifier: str, json_output: bool = False, force: bool = False,
+        include_business: bool = False,
     ) -> dict | None:
         """Switch to specific account.
+
+        ``include_business`` is the person's explicit choice to put a slot of
+        the pinned business org on the default login. Without it the switch is
+        refused, and rotation never passes it.
 
         ``force`` activates the target's stored credentials directly, skipping
         both the already-active no-op guard and the backup-current step —
@@ -6412,6 +6436,7 @@ class ClaudeAccountSwitcher:
             emit_output=not json_output,
             force_activate=force,
             provenance=provenance,
+            include_business=include_business,
         )
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
@@ -6798,6 +6823,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        include_business: bool = False,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -6832,7 +6858,8 @@ class ClaudeAccountSwitcher:
         # the backup is a consumed generation either way.
         pre_data = self._get_sequence_data() or {}
         pre_account = pre_data.get("accounts", {}).get(target_account, {})
-        profiles.guard(pre_account.get("organizationUuid", ""))
+        if not include_business:
+            profiles.guard(pre_account.get("organizationUuid", ""))
         pre_email = pre_account.get("email", "")
         if pre_email:
             pre_org = pre_account.get("organizationUuid", "") or ""
@@ -6920,7 +6947,10 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data()
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
-            profiles.guard(data["accounts"][target_account].get("organizationUuid", ""))
+            if not include_business:
+                profiles.guard(
+                    data["accounts"][target_account].get("organizationUuid", "")
+                )
             target_email = data["accounts"][target_account]["email"]
             to_ref = account_ref(int(target_account), target_email)
             current_identity = self._get_current_account()

@@ -1510,6 +1510,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ),
     )
     parser.add_argument(
+        "--include-business",
+        action="store_true",
+        help=(
+            "With 'list': also show slots in the pinned business organization. "
+            "With 'switch <num|email>': allow switching to one of them. "
+            "Rotation and renewal still skip them"
+        ),
+    )
+    parser.add_argument(
         "--strategy",
         choices=["best", "next-available"],
         metavar="{best,next-available}",
@@ -1725,6 +1734,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.token_status and not args.list:
         parser.error("--token-status can only be used with 'list'")
 
+    if args.include_business and not (args.list or args.switch_to):
+        parser.error(
+            "--include-business can only be used with 'list' or 'switch <num|email>'"
+        )
+
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
         parser.error("--json can only be used with 'list', 'status', or 'switch'")
 
@@ -1821,6 +1835,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             payload = switcher.list_accounts(
                 show_token_status=args.token_status,
                 json_output=args.json,
+                **({"include_business": True} if args.include_business else {}),
             )
             if args.json and isinstance(payload, dict):
                 from claude_swap import renew
@@ -1858,7 +1873,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 payload["modelSource"] = model_source
         elif args.switch_to:
             payload = switcher.manual_switch_to(
-                args.switch_to, json_output=args.json, force=args.force
+                args.switch_to, json_output=args.json, force=args.force,
+                **({"include_business": True} if args.include_business else {}),
             )
         elif args.status:
             payload = switcher.status(json_output=args.json)
