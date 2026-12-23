@@ -168,6 +168,24 @@ def test_codex_usage_request_has_no_redemption_method(tmp_path):
     assert requests[-1]["params"]["excludeResetCreditDetails"] is False
 
 
+def test_usage_version_from_the_native_install(tmp_path):
+    versions = tmp_path / "share" / "claude" / "versions"
+    plain = versions / "2.1.345"
+    plain.parent.mkdir(parents=True)
+    plain.touch()
+    with patch("shutil.which", return_value=str(plain)):
+        assert "claude-cli/2.1.345 " in oauth._usage_client()
+
+    # macOS: versions/<semver> links on into an app bundle.
+    for name, known in (("2.1.357@72a7498efce8.b1f8c440", True), ("next@72a7498efce8", False)):
+        binary = versions / "bundles" / name / "claude.app" / "Contents" / "MacOS" / "claude"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        with patch("shutil.which", return_value=str(binary)):
+            client = oauth._usage_client()
+        assert client.startswith("claude-cli/2.1.357 " if known else "claude-swap/")
+
+
 def test_usage_version_from_homebrew_or_the_real_package_only(tmp_path):
     brew = tmp_path / "Caskroom" / "claude-code" / "2.1.345" / "claude"
     brew.parent.mkdir(parents=True)

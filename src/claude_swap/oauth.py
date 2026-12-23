@@ -401,9 +401,10 @@ def fresh_reset_strings(window: dict) -> tuple[str, str] | None:
 def _usage_client() -> str:
     """Identify cswap and the local Claude Code version whose usage we read.
 
-    The native install links claude to versions/<semver>. The usage service
-    may omit resets for an unknown client. Do not run the binary or guess
-    a version when the install cannot be identified.
+    The native install links claude to versions/<semver>, which on macOS links
+    on to versions/bundles/<semver>@<build>/claude.app/Contents/MacOS/claude.
+    The usage service may omit resets for an unknown client. Do not run the
+    binary or guess a version when the install cannot be identified.
     """
     client = f"claude-swap/{__version__}"
     try:
@@ -411,6 +412,8 @@ def _usage_client() -> str:
         version = None
         if binary.parent.name == "versions":
             version = binary.name
+        elif binary.match("versions/bundles/*@*/claude.app/Contents/MacOS/claude"):
+            version = binary.parents[3].name.partition("@")[0]
         elif binary.match("Caskroom/claude-code/*/claude"):
             version = binary.parent.name
         elif binary.match("@anthropic-ai/claude-code/cli.js"):
