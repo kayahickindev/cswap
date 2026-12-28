@@ -107,6 +107,31 @@ def reserved(org: str) -> bool:
     return bool(pin and (not org or pin["org"] == str(org).casefold()))
 
 
+def business_identity(record: dict) -> dict[str, str]:
+    """Bind one managed subscription slot to its current business identity."""
+    pin = read_pin("business")
+    account = record.get("uuid")
+    if (not pin or record.get("kind", "oauth") != "oauth"
+            or not isinstance(account, str) or not account.strip()):
+        raise ConfigError("Expected a managed OAuth account in the pinned business organization.")
+    identity = _identity(record.get("email"), record.get("organizationUuid"))
+    if identity["org"] != pin["org"]:
+        raise ConfigError("Account is outside the pinned business organization.")
+    return {**identity, "uuid": account}
+
+
+def rotation_allowed(record: dict) -> bool:
+    """An explicit grant is for the auto engine only, never sessions or renewal."""
+    if "businessRotation" not in record:
+        return not reserved(record.get("organizationUuid", ""))
+    if record.get("disabled"):
+        return False
+    try:
+        return record["businessRotation"] == business_identity(record)
+    except (ConfigError, OSError):
+        return False
+
+
 def guard(org: str) -> None:
     if reserved(org):
         raise ConfigError(

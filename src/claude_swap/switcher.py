@@ -927,7 +927,7 @@ class ClaudeAccountSwitcher:
             return config_file.read_text(encoding="utf-8")
         return ""
 
-    def _account_is_switchable(self, account_num: str) -> bool:
+    def _account_is_switchable(self, account_num: str, *, automatic: bool = False) -> bool:
         """Whether a slot has both stored credentials and config backups.
 
         Used by switch() and switch_to() to decide whether a target slot can
@@ -936,7 +936,12 @@ class ClaudeAccountSwitcher:
         """
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
-        if not record or profiles.reserved(record.get("organizationUuid", "")):
+        if not record:
+            return False
+        if automatic:
+            if not profiles.rotation_allowed(record):
+                return False
+        elif profiles.reserved(record.get("organizationUuid", "")):
             return False
         email = record.get("email", "")
         if not self._read_account_credentials(str(account_num), email):
@@ -1741,7 +1746,7 @@ class ClaudeAccountSwitcher:
         eligible (on-demand callers). ``scheduled=True`` preserves valid
         future plans while still allowing due plans to beat the serve TTL.
         """
-        accounts_info = self._build_accounts_info()
+        accounts_info = self._build_accounts_info(automatic=True)
         return self._collect_usage_entries(
             accounts_info, fetch=fetch, scheduled=scheduled
         )
@@ -1847,8 +1852,8 @@ class ClaudeAccountSwitcher:
         return [
             str(num)
             for num in data.get("sequence", [])
-            if self._account_is_switchable(str(num))
-            and not self._disabled_from_data(data, str(num))
+            if not self._disabled_from_data(data, str(num))
+            and self._account_is_switchable(str(num), automatic=True)
         ]
 
     @staticmethod
@@ -1856,7 +1861,7 @@ class ClaudeAccountSwitcher:
         """Whether a slot is flagged out of rotation in already-loaded data."""
         record = data.get("accounts", {}).get(str(account_num))
         return bool(record and (
-            record.get("disabled") or profiles.reserved(record.get("organizationUuid", ""))
+            record.get("disabled") or not profiles.rotation_allowed(record)
         ))
 
     def is_account_disabled(self, account_num: str) -> bool:
@@ -1873,7 +1878,9 @@ class ClaudeAccountSwitcher:
             if self._disabled_from_data(data, str(num))
         ]
 
-    def set_account_disabled(self, identifier: str, disabled: bool) -> None:
+    def set_account_disabled(
+        self, identifier: str, disabled: bool, *, include_business: bool = False,
+    ) -> None:
         """Hold an account out of rotation (``disabled=True``) or return it.
 
         Disabling only affects automatic selection — the auto-switch engine,
@@ -1890,25 +1897,32 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
-        # resolve_account migrates org fields and hard-errors on ambiguity.
-        account_num, email, _ = self.resolve_account(identifier)
-
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-
+        self._get_sequence_data_migrated()
         verb = "disabled" if disabled else "enabled"
-        if bool(record.get("disabled")) == disabled:
-            print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
-            return
-
-        if disabled:
-            record["disabled"] = True
-        else:
-            record.pop("disabled", None)
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
+        with FileLock(self.lock_file):
+            account_num = self._resolve_account_identifier(identifier)
+            if not account_num:
+                raise AccountNotFoundError(f"No account found with identifier: {identifier}")
+            data = self._get_sequence_data() or {}
+            record = data.get("accounts", {}).get(account_num)
+            if not record:
+                raise AccountNotFoundError(f"Account-{account_num} does not exist")
+            email = record.get("email", "")
+            before = record.copy()
+            if disabled:
+                record["disabled"] = True
+                record.pop("businessRotation", None)
+            else:
+                if include_business:
+                    record["businessRotation"] = profiles.business_identity(record)
+                else:
+                    profiles.guard(record.get("organizationUuid", ""))
+                record.pop("disabled", None)
+            if before == record:
+                print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
+                return
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
         self._logger.info(f"{verb.capitalize()} account {account_num}: {email}")
 
         print(f"{accent(verb.capitalize())} Account-{account_num} ({email}).")
@@ -4070,14 +4084,14 @@ class ClaudeAccountSwitcher:
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
 
     def _build_accounts_info(
-        self, *, include_business: bool = False
+        self, *, include_business: bool = False, automatic: bool = False
     ) -> list[tuple[int, str, str, str, bool, str, str]]:
         """Build per-account (num, email, org_name, org_uuid, is_active, creds, alias).
 
         The pinned business org is left out before any login read, unless the
         caller asked to show it (``list --include-business``) or one of its
-        slots is the live login after an explicit switch. The scheduler must be
-        able to read the live slot, or it takes the pick for a broken login.
+        slots is the live login. The auto engine may also poll individually
+        authorized business slots. Other callers retain the original listing.
 
         Shared by list_accounts and the usage-aware switch helpers so the active
         slot is detected and credentials are read in exactly one place. The
@@ -4104,8 +4118,12 @@ class ClaudeAccountSwitcher:
             org_name = account.get("organizationName", "") or ""
             org_uuid = account.get("organizationUuid", "") or ""
             is_active = str(num) == active_num
-            if not (include_business or is_active) and profiles.reserved(org_uuid):
-                continue
+            if not (include_business or is_active):
+                if automatic:
+                    if not profiles.rotation_allowed(account):
+                        continue
+                elif profiles.reserved(org_uuid):
+                    continue
             alias = account.get("alias", "") or ""
 
             if is_active:
@@ -6327,13 +6345,13 @@ class ClaudeAccountSwitcher:
 
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False,
-        include_business: bool = False,
+        include_business: bool = False, *, automatic: bool = False,
     ) -> dict | None:
         """Switch to specific account.
 
         ``include_business`` is the person's explicit choice to put a slot of
         the pinned business org on the default login. Without it the switch is
-        refused, and rotation never passes it.
+        refused. The engine sets ``automatic`` to check per-seat grants instead.
 
         ``force`` activates the target's stored credentials directly, skipping
         both the already-active no-op guard and the backup-current step —
@@ -6437,6 +6455,7 @@ class ClaudeAccountSwitcher:
             force_activate=force,
             provenance=provenance,
             include_business=include_business,
+            automatic=automatic,
         )
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
@@ -6824,6 +6843,7 @@ class ClaudeAccountSwitcher:
         force_activate: bool = False,
         provenance: dict | None = None,
         include_business: bool = False,
+        automatic: bool = False,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -6858,8 +6878,17 @@ class ClaudeAccountSwitcher:
         # the backup is a consumed generation either way.
         pre_data = self._get_sequence_data() or {}
         pre_account = pre_data.get("accounts", {}).get(target_account, {})
-        if not include_business:
-            profiles.guard(pre_account.get("organizationUuid", ""))
+
+        def check_target(record: dict) -> None:
+            if automatic:
+                if (record.get("disabled") or not profiles.rotation_allowed(record)
+                        or any(record.get(k) != pre_account.get(k) for k in
+                               ("uuid", "organizationUuid", "email", "kind", "businessRotation"))):
+                    raise ConfigError("Automatic switch target changed or is no longer eligible.")
+            elif not include_business:
+                profiles.guard(record.get("organizationUuid", ""))
+
+        check_target(pre_account)
         pre_email = pre_account.get("email", "")
         if pre_email:
             pre_org = pre_account.get("organizationUuid", "") or ""
@@ -6947,10 +6976,7 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data()
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
-            if not include_business:
-                profiles.guard(
-                    data["accounts"][target_account].get("organizationUuid", "")
-                )
+            check_target(data["accounts"][target_account])
             target_email = data["accounts"][target_account]["email"]
             to_ref = account_ref(int(target_account), target_email)
             current_identity = self._get_current_account()

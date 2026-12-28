@@ -1731,6 +1731,10 @@ class TestDisableEnableDispatch:
         switcher = self._run(["enable", "user@example.com"])
         switcher.set_account_disabled.assert_called_once_with("user@example.com", False)
 
+    def test_enable_verified_business_seat(self):
+        switcher = self._run(["enable", "4", "--include-business"])
+        switcher.set_account_disabled.assert_called_once_with("4", False, include_business=True)
+
     def test_legacy_disable_flag_forwards(self):
         switcher = self._run(["--disable-account", "3"])
         switcher.set_account_disabled.assert_called_once_with("3", True)
