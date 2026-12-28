@@ -50,7 +50,8 @@ jobs:
   # the name branch protection matches on, and renaming it silently drops the
   # required check.
   macos-keychain:
-    runs-on: macos-latest
+    # ARM capacity timeouts left the full suite without a runner. Keep the same macOS release.
+    runs-on: macos-26-intel
 
     steps:
       - uses: actions/checkout@v4
