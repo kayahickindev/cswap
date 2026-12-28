@@ -3801,6 +3801,7 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data()
             if int(d_num) in data["sequence"]:
                 data["sequence"].remove(int(d_num))
+            profiles.revoke(data["accounts"][d_num])
             del data["accounts"][d_num]
             self._write_json(self.sequence_file, data)
             self._prune_mappings(d_email, d_org)
@@ -3811,6 +3812,7 @@ class ClaudeAccountSwitcher:
             self._delete_account_files(migrate_from, old_email)
             if int(migrate_from) in data["sequence"]:
                 data["sequence"].remove(int(migrate_from))
+            profiles.revoke(data["accounts"][migrate_from])
             del data["accounts"][migrate_from]
             self._write_json(self.sequence_file, data)
 
@@ -4009,6 +4011,7 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data()
             if int(d_num) in data["sequence"]:
                 data["sequence"].remove(int(d_num))
+            profiles.revoke(data["accounts"][d_num])
             del data["accounts"][d_num]
             self._write_json(self.sequence_file, data)
             self._prune_mappings(d_email, d_org)
@@ -4019,6 +4022,7 @@ class ClaudeAccountSwitcher:
             self._delete_account_files(migrate_from, old_email)
             if int(migrate_from) in data["sequence"]:
                 data["sequence"].remove(int(migrate_from))
+            profiles.revoke(data["accounts"][migrate_from])
             del data["accounts"][migrate_from]
             self._write_json(self.sequence_file, data)
 
@@ -4130,15 +4134,18 @@ class ClaudeAccountSwitcher:
                 print(dimmed("Cancelled"))
                 return
 
-        # Remove backup files
-        self._delete_account_files(account_num, email)
-
-        # Update sequence.json
-        del data["accounts"][account_num]
-        data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
-        data["lastUpdated"] = get_timestamp()
-
-        self._write_json(self.sequence_file, data)
+        # Confirmation may have waited while another terminal edited the roster.
+        with FileLock(self.lock_file):
+            data = self._get_sequence_data() or {}
+            current = data.get("accounts", {}).get(account_num)
+            if not current or self._rotation_identity(current) != self._rotation_identity(account_info):
+                raise ConfigError("Account changed during confirmation. Check the slot and retry.")
+            self._delete_account_files(account_num, email)
+            profiles.revoke(current)
+            del data["accounts"][account_num]
+            data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
         self._logger.info(f"Removed account {account_num}: {email}")
         print(f"{accent('Removed')} Account-{account_num} ({email})")
 
@@ -7617,6 +7624,7 @@ class ClaudeAccountSwitcher:
         if data:
             for account_num, account_info in data.get("accounts", {}).items():
                 email = account_info.get("email", "")
+                profiles.revoke(account_info)
                 nums = [account_num]
                 if str(account_num) != "None":
                     nums.append("None")

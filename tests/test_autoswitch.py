@@ -8680,8 +8680,10 @@ class TestPinnedBusinessOrg:
         profiles.init("personal", "a@example.com", self.HOME)
         histories = [profiles.root() / name / "config" / "history.jsonl"
                      for name in profiles.NAMES]
-        for file in histories:
-            file.write_bytes(file.parent.parent.name.encode())
+        histories.append(h.temp_home / ".claude" / "history.jsonl")
+        history_data = {file: f"unique history {n}".encode() for n, file in enumerate(histories)}
+        for file, expected in history_data.items():
+            file.write_bytes(expected)
         # The pin belongs to seat 2. Only its teammate in slot 4 opts in.
         h.switcher.set_account_disabled("3", True)
         data = h.switcher._get_sequence_data()
@@ -8702,13 +8704,13 @@ class TestPinnedBusinessOrg:
         with patch("claude_swap.oauth.try_fetch_usage_for_account",
                    side_effect=TestAdaptiveScheduler._counting_fetch(counts, usage)):
             outcome = h.engine.tick()
-        assert "4" in counts and "2" not in counts
+        assert counts.get("1") and counts.get("4") and "2" not in counts
         assert outcome is TickOutcome.SWITCHED, h.events
         assert h.active_number() == 4
         assert h.engine._read_state()["lastSwitchTo"] == "4"
         assert any(isinstance(e, SwitchEvent) and not e.dry_run for e in h.events)
-        for file in histories:
-            assert file.read_bytes() == file.parent.parent.name.encode()
+        for file, expected in history_data.items():
+            assert file.read_bytes() == expected
 
     def test_disabling_revokes_auto_permission_and_keeps_renewal_separate(self, h):
         from claude_swap import profiles, renew
@@ -8837,15 +8839,19 @@ class TestPinnedBusinessOrg:
         h.switcher.set_account_disabled("4", False, include_business=True)
         original = h.switcher._run_usage_fetches
 
-        def withdraw_before_workers(*a, **kw):
+        started = []
+
+        def withdraw_before_workers(infos, *a, **kw):
+            started.extend(str(row[0]) for row in infos)
             h.switcher.set_account_disabled("4", True)
-            return original(*a, **kw)
+            return original(infos, *a, **kw)
 
         monkeypatch.setattr(h.switcher, "_run_usage_fetches", withdraw_before_workers)
         counts = {}
         with patch("claude_swap.oauth.try_fetch_usage_for_account",
                    side_effect=TestAdaptiveScheduler._counting_fetch(counts, {})):
             h.switcher.usage_entries_by_account(fetch={"4"})
+        assert "4" in started and h.switcher.is_account_disabled("4")
         assert "4" not in counts
 
     @pytest.mark.parametrize("name", ["personal", "business"])
@@ -8885,3 +8891,27 @@ class TestPinnedBusinessOrg:
                 )
             read.assert_not_called()
             assert result.error == "transient"
+
+    def test_removed_business_seat_loses_its_permit(self, h):
+        from claude_swap import profiles
+
+        h.switcher.set_account_disabled("4", False, include_business=True)
+        permit, = profiles.root().glob("rotation-*.json")
+        h.switcher.remove_account("4", assume_yes=True)
+        assert "4" not in h.switcher._get_sequence_data()["accounts"]
+        assert "4" not in h.switcher.switchable_account_numbers()
+        assert not permit.exists()
+        assert profiles.read_pin("business")["org"] == self.WORK
+
+    def test_removal_confirmation_preserves_concurrent_disable(self, h, monkeypatch):
+        h.switcher.set_account_disabled("4", False, include_business=True)
+
+        def confirm(_prompt):
+            h.switcher.set_account_disabled("4", True)
+            return "y"
+
+        monkeypatch.setattr("builtins.input", confirm)
+        h.switcher.remove_account("3")
+        accounts = h.switcher._get_sequence_data()["accounts"]
+        assert "3" not in accounts and accounts["4"]["disabled"]
+        assert "businessRotation" not in accounts["4"]
