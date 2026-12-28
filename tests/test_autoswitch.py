@@ -8790,3 +8790,98 @@ class TestPinnedBusinessOrg:
         monkeypatch.setattr(h.switcher, "_read_account_config",
                             lambda num, email: "" if num == "4" else original(num, email))
         assert h.switcher.switchable_account_numbers() == ["1", "3"]
+
+    def test_stale_roster_cannot_undo_withdrawal(self, h):
+        from claude_swap.exceptions import ConfigError
+
+        h.switcher.set_account_disabled("4", False, include_business=True)
+        stale = h.switcher._get_sequence_data()
+        h.switcher.set_account_disabled("4", True)
+        h.switcher._write_json(h.switcher.sequence_file, stale)
+        assert h.switcher.is_account_disabled("4")
+        with pytest.raises(ConfigError):
+            h.switcher.switch_to("4", json_output=True, automatic=True)
+
+    def test_recreated_account_with_same_email_needs_new_permission(self, h):
+        from claude_swap.exceptions import ConfigError
+
+        h.switcher.set_account_disabled("4", False, include_business=True)
+        h.switcher._write_account_config("4", "d@example.com", json.dumps({
+            "oauthAccount": {"emailAddress": "d@example.com", "accountUuid": "new",
+                             "organizationUuid": self.WORK}
+        }))
+        assert "4" not in h.switcher.switchable_account_numbers()
+        assert "4" not in h.switcher.usage_entries_by_account(fetch=set())
+        with pytest.raises(ConfigError):
+            h.switcher.switch_to("4", json_output=True, automatic=True)
+        assert h.active_number() == 1
+
+    def test_changed_ranking_cannot_activate_a_different_seat(self, h, monkeypatch):
+        for slot in ("2", "4"):
+            h.switcher.set_account_disabled(slot, False, include_business=True)
+        original = h.engine._freshen_target
+
+        def swap_after_ranking(number, email):
+            result = original(number, email)
+            h.switcher.swap_accounts("2", "4")
+            return result
+
+        monkeypatch.setattr(h.engine, "_freshen_target", swap_after_ranking)
+        outcome = h.tick_with_usage({
+            "1": _usage(100), "2": _usage(1), "3": _usage(100), "4": _usage(100),
+        })
+        assert h.switcher.account_email("2") == "d@example.com"
+        assert outcome is not TickOutcome.SWITCHED and h.active_number() == 1
+
+    def test_withdraw_during_poll_prevents_fetch(self, h, monkeypatch):
+        h.switcher.set_account_disabled("4", False, include_business=True)
+        original = h.switcher._run_usage_fetches
+
+        def withdraw_before_workers(*a, **kw):
+            h.switcher.set_account_disabled("4", True)
+            return original(*a, **kw)
+
+        monkeypatch.setattr(h.switcher, "_run_usage_fetches", withdraw_before_workers)
+        counts = {}
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   side_effect=TestAdaptiveScheduler._counting_fetch(counts, {})):
+            h.switcher.usage_entries_by_account(fetch={"4"})
+        assert "4" not in counts
+
+    @pytest.mark.parametrize("name", ["personal", "business"])
+    def test_unmarked_native_profile_refuses_automatic_activity(self, h, monkeypatch, name):
+        from claude_swap import profiles
+
+        profiles.init("personal", "a@example.com", self.HOME)
+        h.switcher.set_account_disabled("4", False, include_business=True)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profiles.root() / name / "config"))
+        with patch.object(h.switcher, "usage_entries_by_account") as fetch:
+            assert h.engine.tick() is TickOutcome.ERROR
+        fetch.assert_not_called()
+        assert h.active_number() == 1
+
+    def test_add_changed_uuid_revokes_old_consent(self, h):
+        from claude_swap import profiles
+
+        h.switcher.set_account_disabled("4", False, include_business=True)
+        h.make_live("d@example.com", 4)
+        config = h.temp_home / ".claude.json"
+        live = json.loads(config.read_text())
+        live["oauthAccount"].update(organizationUuid=self.WORK, accountUuid="recreated")
+        config.write_text(json.dumps(live))
+        h.switcher.add_account()
+        record = h.switcher._get_sequence_data()["accounts"]["4"]
+        assert record["uuid"] == "recreated" and record["disabled"]
+        assert "businessRotation" not in record
+        assert not list(profiles.root().glob("rotation-*.json"))
+
+    def test_withdraw_before_locked_refresh_skips_the_backup(self, h):
+        h.switcher.set_account_disabled("4", False, include_business=True)
+        with h.switcher.rotation_snapshot():
+            h.switcher.set_account_disabled("4", True)
+            with patch.object(h.switcher, "_read_account_credentials_ex") as read:
+                result = h.switcher._consume_backup_grant_locked(
+                    "4", "d@example.com", "synthetic"
+                )
+            read.assert_not_called()
+            assert result.error == "transient"
