@@ -1515,7 +1515,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=(
             "With 'list': also show slots in the pinned business organization. "
             "With 'switch <num|email>': allow switching to one of them. "
-            "Rotation and renewal still skip them"
+            "With 'enable <num|email>': admit that managed subscription to "
+            "automatic rotation. Renewal still skips business slots"
         ),
     )
     parser.add_argument(
@@ -1734,9 +1735,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.token_status and not args.list:
         parser.error("--token-status can only be used with 'list'")
 
-    if args.include_business and not (args.list or args.switch_to):
+    if args.include_business and not (args.list or args.switch_to or args.enable_account):
         parser.error(
-            "--include-business can only be used with 'list' or 'switch <num|email>'"
+            "--include-business can only be used with 'list' or 'switch <num|email>' "
+            "or 'enable <num|email>'"
         )
 
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
@@ -1830,7 +1832,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.disable_account is not None:
             switcher.set_account_disabled(args.disable_account, True)
         elif args.enable_account is not None:
-            switcher.set_account_disabled(args.enable_account, False)
+            switcher.set_account_disabled(
+                args.enable_account, False,
+                **({"include_business": True} if args.include_business else {}),
+            )
         elif args.list:
             payload = switcher.list_accounts(
                 show_token_status=args.token_status,

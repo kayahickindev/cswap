@@ -11,7 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from claude_swap.exceptions import ConfigError, LockError
 
@@ -105,6 +105,72 @@ def reserved(org: str) -> bool:
     except (ConfigError, OSError):
         return True  # ambiguous policy must not silently unlock an account
     return bool(pin and (not org or pin["org"] == str(org).casefold()))
+
+
+def business_identity(record: dict) -> dict[str, str]:
+    """Bind one managed subscription slot to its current business identity."""
+    pin = read_pin("business")
+    account = record.get("uuid")
+    if (not pin or record.get("kind", "oauth") != "oauth"
+            or not isinstance(account, str) or not account.strip()):
+        raise ConfigError("Expected a managed OAuth account in the pinned business organization.")
+    identity = _identity(record.get("email"), record.get("organizationUuid"))
+    if identity["org"] != pin["org"]:
+        raise ConfigError("Account is outside the pinned business organization.")
+    return {**identity, "uuid": account}
+
+
+def _permit(record: dict) -> Path | None:
+    key = record.get("businessRotation")
+    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+        return None
+    _check(root())
+    return root() / f"rotation-{key}.json"
+
+
+def revoke(record: dict) -> None:
+    """A stale roster write cannot restore a withdrawn permission."""
+    permit = _permit(record)
+    if permit:
+        permit.unlink(missing_ok=True)
+    record.pop("businessRotation", None)
+
+
+def enroll(record: dict) -> None:
+    identity = business_identity(record)
+    if "businessRotation" in record and rotation_allowed(record):
+        return
+    revoke(record)
+    key = uuid4().hex
+    permit = root() / f"rotation-{key}.json"
+    with open(permit, "x", encoding="utf-8",
+              opener=lambda p, flags: os.open(p, flags, 0o600)) as out:
+        json.dump(identity, out)
+    record["businessRotation"] = key
+
+
+def rotation_allowed(record: dict) -> bool:
+    """A permit is for the auto engine only, never sessions or renewal."""
+    if "businessRotation" not in record:
+        return not reserved(record.get("organizationUuid", ""))
+    if record.get("disabled"):
+        return False
+    try:
+        permit = _permit(record)
+        if not permit:
+            return False
+        _check(permit, directory=False)
+        return json.loads(permit.read_text(encoding="utf-8")) == business_identity(record)
+    except (ConfigError, OSError, ValueError):
+        return False
+
+
+def guard_native_directory() -> None:
+    """A copied or symlinked CLAUDE_CONFIG_DIR may have lost the launcher marker."""
+    folder = os.environ.get("CLAUDE_CONFIG_DIR")
+    if (os.environ.get(MARKER)
+            or (folder and Path(folder).expanduser().resolve().is_relative_to(root().resolve()))):
+        raise ConfigError("Leave the isolated Claude profile before using cswap.")
 
 
 def guard(org: str) -> None:
