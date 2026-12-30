@@ -269,6 +269,20 @@ CLOSING_WEEK_MARGIN_S = 2 * 3600.0
 # ahead of plan does not hand it back to a seat and then return an hour later.
 CLOSING_WEEK_HOLD_FACTOR = 2.0
 
+# One full 5h window of a Team premium seat spends about this many points of
+# its week (15.5 to 16.9 across five seats, December 2026). A seat can only
+# spend its week through 5h windows, so the windows left before the weekly
+# reset cap what it can still use.
+SEAT_WINDOW_WEEK_PCT = 16.0
+
+# A seat's week is closing once spending the rest of it would take more than
+# this share of the 5h windows it has left. Seats take turns on one login, so
+# none of them gets to fill every window. The seat already working keeps the
+# status at the lower share, or its own burn would hand the login to a closing
+# weekly-only week and take it back an hour later.
+SEAT_WINDOW_SHARE = 0.5
+SEAT_WINDOW_HOLD_SHARE = 0.25
+
 # Horizon past which a sooner reset stops being worth real headroom. The escape
 # above was measured on minutes-scale resets; days-scale is the opposite trade,
 # since neither account returns within the session. 4h keeps most of a 5-hour
@@ -1026,6 +1040,38 @@ def _has_five_hour_window(usage: dict | str | None) -> bool:
     return isinstance(window, dict) and isinstance(
         window.get("pct"), (int, float)
     )
+
+
+def _seat_week_closing(
+    usage: dict | str | None, now: float, ceiling: float, share: float
+) -> bool:
+    """Whether a seat must use its 5h windows now or lose part of its week.
+
+    Compares what is left of the week with ``share`` of what the remaining 5h
+    windows can still spend: the rest of the open window, then one window per
+    five hours up to the weekly reset. False for an account without a 5h
+    window, a spent week, or an unknown weekly reset.
+    """
+    if not isinstance(usage, dict) or not _has_five_hour_window(usage):
+        return False
+    week = usage.get("seven_day")
+    if not isinstance(week, dict) or not isinstance(
+        week.get("pct"), (int, float)
+    ):
+        return False
+    week_reset = _seven_day_reset_ts(usage, now)
+    left = ceiling - float(week["pct"])
+    if week_reset is None or left <= 0:
+        return False
+    five = usage["five_hour"]
+    window_reset = _parse_reset_ts(five.get("resets_at"))
+    windows = 0.0
+    start = now
+    if window_reset is not None and window_reset > now:
+        windows = max(0.0, ceiling - float(five["pct"])) / 100.0
+        start = min(window_reset, week_reset)
+    windows += (week_reset - start) / (5 * 3600.0) * ceiling / 100.0
+    return left >= windows * SEAT_WINDOW_WEEK_PCT * share
 
 
 def _closing_week(
@@ -2900,6 +2946,12 @@ class AutoSwitchEngine:
             < was - RECOVERY_HYSTERESIS_S
         )
 
+    def _same_organization(self, a: str, b: str) -> bool:
+        """Whether two slots are logins of one organization (Team seats)."""
+        accounts = (self.switcher._get_sequence_data() or {}).get("accounts", {})
+        org = accounts.get(a, {}).get("organizationUuid")
+        return bool(org) and org == accounts.get(b, {}).get("organizationUuid")
+
     def _rank_candidates(
         self,
         *,
@@ -2936,8 +2988,24 @@ class AutoSwitchEngine:
         # left goes ahead of the seats, and the one spending it holds it.
         closing: str | None = None
         active_closing = False
+        # A seat about to lose part of its week goes ahead of even that.
+        closing_seats: set[str] = set()
+        active_closing_seat = False
         if consume_first:
             fleet = [current, *oauth_candidates]
+            closing_seats = {
+                num
+                for num in oauth_candidates
+                if _five_hour_has_room(usage.get(num))
+                and _seat_week_closing(
+                    usage.get(num), now, self.settings.threshold,
+                    SEAT_WINDOW_SHARE,
+                )
+            }
+            active_closing_seat = _seat_week_closing(
+                usage.get(current), now, self.settings.threshold,
+                SEAT_WINDOW_HOLD_SHARE,
+            )
             # The 7d readings are on the rescaled decision scale, so the
             # planning burn moves onto it too and the hours needed stay real.
             weekly_rate = self.settings.weekly_burn_pct_per_hour
@@ -3088,27 +3156,39 @@ class AutoSwitchEngine:
                     # the threshold we must move, so any healthy account
                     # qualifies and the sort picks soonest).
                     #
-                    # A closing week comes first and is held until spent.
-                    # Otherwise an account with a 5h window (a Team seat)
-                    # outranks a weekly-only one: a weekly-only account hands
-                    # off to a seat whose 5h has room, and a seat never leaves
-                    # for a weekly-only account below the threshold. Between
-                    # two of a kind the reset rule stands.
+                    # A seat whose own week is closing comes first while its 5h
+                    # has room, then a closing weekly-only week, which is held
+                    # until spent. Otherwise an account with a 5h window (a
+                    # Team seat) outranks a weekly-only one: a weekly-only
+                    # account hands off to a seat whose 5h has room, and a seat
+                    # never leaves for a weekly-only account below the
+                    # threshold. Between two of a kind the reset rule stands.
                     if trigger == "consume-first":
                         has_five_hour = _has_five_hour_window(usage.get(num))
-                        if num == closing:
+                        if num in closing_seats and not active_closing_seat:
                             pass
-                        elif active_closing:
+                        elif num == closing:
+                            if active_closing_seat:
+                                continue
+                        elif active_closing or (
+                            active_closing_seat and num not in closing_seats
+                        ):
                             continue
                         elif has_five_hour != active_has_five_hour:
                             if not has_five_hour or not _five_hour_has_room(
                                 usage.get(num)
                             ):
                                 continue
-                        elif self.settings.drain_first:
+                        elif (
+                            self.settings.drain_first
+                            and not self._same_organization(num, current)
+                        ):
                             # Two of a kind and the active one still has
                             # room: drain it. The reset rule still orders the
-                            # hand-off once it reaches the line.
+                            # hand-off once it reaches the line. Seats of one
+                            # organization share its prompt cache, so moving
+                            # between them costs nothing and the reset rule
+                            # below decides.
                             continue
                         elif (
                             reset_ts is None
@@ -3149,17 +3229,20 @@ class AutoSwitchEngine:
                     (0, recovery_ts, -h) if by_recovery else (1, -h, recovery_ts)
                 )
             elif consume_first:
-                # Among accounts whose 5h window has room: a closing week
-                # first, then accounts with a 5h window (Team seats), then
-                # soonest weekly reset (unknown resets sort last), most
-                # headroom breaks ties, then sequence order. When no 5h
-                # window has room, the most headroom wins: landing on the
-                # fullest one only moves the next hand-off into the cooldown.
+                # Among accounts whose 5h window has room: a seat whose week
+                # is closing, then a closing weekly-only week, then accounts
+                # with a 5h window (Team seats), then soonest weekly reset
+                # (unknown resets sort last), most headroom breaks ties, then
+                # sequence order. When no 5h window has room, the most headroom
+                # wins: landing on the fullest one only moves the next hand-off
+                # into the cooldown.
                 reset_key = reset_ts if reset_ts is not None else float("inf")
                 seat_rank = (
                     0
+                    if num in closing_seats
+                    else 1
                     if num == closing
-                    else 1 if _has_five_hour_window(usage.get(num)) else 2
+                    else 2 if _has_five_hour_window(usage.get(num)) else 3
                 )
                 key = (
                     (0, seat_rank, reset_key, -h)
