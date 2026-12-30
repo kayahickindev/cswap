@@ -77,9 +77,11 @@ class AutoSwitchSettings:
     # a usage limit to continue on the new login.
     resume_stalled: bool = True
     # Below the switch line, stay on the active login instead of moving to
-    # another of its kind whose week ends sooner. Every switch makes each live
-    # session write its whole context again, so a move that only reorders two
-    # like accounts costs more than it saves. Seats still go first (a
+    # another of its kind whose week ends sooner. A switch to another
+    # organization makes each live session write its whole context again, so a
+    # move that only reorders two like accounts costs more than it saves.
+    # Seats of one organization share its cache and are exempt: the seat whose
+    # week ends sooner takes over. Seats still go first (a
     # weekly-only account hands back to a seat with 5h room) and a closing
     # week still takes over; at the line the hand-off still picks by reset.
     drain_first: bool = False

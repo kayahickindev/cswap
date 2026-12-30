@@ -4470,6 +4470,165 @@ class TestClosingWeeksBurnBeforeReset:
         assert h.active_number() == 7
 
 
+class TestSeatWindowsFirst:
+    """Kaya's rule (2026-12-30): the Team seats' 5h windows are what limits
+    how much quota gets used, so a seat about to lose part of its week is used
+    first, and seats of one organization trade places freely."""
+
+    _EMAILS = {**TestFiveHourSeatsFirst._EMAILS, 2: "mfs"}
+
+    # `cswap list` at 1:28 PM ET 12-30: hello, with 143h left, had been active
+    # for 34h while support was 4.5h from losing 85% of its week.
+    _LIVE_12_30 = {
+        "1": _max_now(0, 0, 90.5),
+        "2": _max_now(22, 44, 79.5),
+        "3": _max_now(82, 11, 13.5),
+        "4": _max_now(0, 0, 144.5),
+        "5": _seat_now(0, 14, 0, 37.5),
+        "6": _seat_now(0, 0, 0, 143.5),
+        "7": _seat_now(8, 1, 0, 166.5),
+        "8": _seat_now(0, 15, 0, 4.5),
+        "9": _seat_now(4, 63, 2, 15.5),
+    }
+
+    def _fleet(self, temp_home: Path, active: int, **settings) -> EngineHarness:
+        """The live settings, with slots 5-9 in one organization."""
+        h = TestSoonestWeeklyResetFirst._fleet(self, temp_home, active, **{
+            "strategy": "tiered", "threshold": 95.0, "model_threshold": 80.0,
+            "weekly_threshold": 99.0, "weekly_burn_pct_per_hour": 2.5,
+            "drain_first": True, **settings,
+        })
+        data = h.switcher._get_sequence_data()
+        for num, account in data["accounts"].items():
+            org = "team" if int(num) >= 5 else f"org-{num}"
+            account["organizationUuid"] = org
+            h.switcher._write_account_config(num, account["email"], json.dumps({
+                "oauthAccount": {
+                    "emailAddress": account["email"],
+                    "accountUuid": account["uuid"],
+                    "organizationUuid": org,
+                },
+            }))
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        live = temp_home / ".claude.json"
+        config = json.loads(live.read_text())
+        config["oauthAccount"]["organizationUuid"] = (
+            "team" if active >= 5 else f"org-{active}"
+        )
+        live.write_text(json.dumps(config))
+        return h
+
+    def _live(self, **overrides) -> dict:
+        return {**self._LIVE_12_30, **overrides}
+
+    def test_the_live_fleet_leaves_for_the_seat_about_to_lose_its_week(
+        self, temp_home
+    ):
+        h = self._fleet(temp_home, 7)
+        assert h.tick_with_usage(self._live()) is TickOutcome.SWITCHED
+        assert h.active_number() == 8
+
+    def test_a_full_window_hands_off_to_the_next_seat_to_end(self, temp_home):
+        h = self._fleet(temp_home, 8)
+        outcome = h.tick_with_usage(self._live(**{"8": _seat_now(96, 30, 0, 3)}))
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 9
+
+    def test_the_seat_ending_first_is_not_left(self, temp_home):
+        h = self._fleet(temp_home, 8)
+        assert h.tick_with_usage(self._live()) is TickOutcome.NO_ACTION
+        assert h.active_number() == 8
+
+    def test_seats_of_one_organization_follow_the_sooner_week(self, temp_home):
+        """Neither week is closing; drainFirst does not hold the later one."""
+        h = self._fleet(temp_home, 7)
+        outcome = h.tick_with_usage({
+            "6": _seat_now(10, 50, 0, 100),
+            "7": _seat_now(20, 50, 0, 150),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 6
+
+    def test_drain_first_still_holds_between_organizations(self, temp_home):
+        h = self._fleet(temp_home, 7)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["6"]["organizationUuid"] = "another-team"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        outcome = h.tick_with_usage({
+            "6": _seat_now(10, 50, 0, 100),
+            "7": _seat_now(20, 50, 0, 150),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+
+    def test_a_closing_max_week_yields_to_a_closing_seat(self, temp_home):
+        h = self._fleet(temp_home, 3)
+        outcome = h.tick_with_usage({
+            "3": _max_now(82, 11, 8),
+            "5": _seat_now(0, 14, 0, 32),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 5
+
+    def test_a_closing_seat_is_not_left_for_a_closing_max_week(self, temp_home):
+        """Its own burn does not end the status: 60 points into the window
+        the seat needs under half of what is left, but over a quarter."""
+        h = self._fleet(temp_home, 5)
+        outcome = h.tick_with_usage({
+            "3": _max_now(82, 11, 8),
+            "5": _seat_now(60, 60, 0, 32),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 5
+
+    def test_a_closing_seat_with_a_full_window_leaves_the_max_week_alone(
+        self, temp_home
+    ):
+        h = self._fleet(temp_home, 3)
+        outcome = h.tick_with_usage({
+            "3": _max_now(82, 11, 8),
+            "5": _seat_now(90, 14, 0, 32),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+
+    def test_a_seat_with_time_to_spare_yields_to_a_closing_max_week(
+        self, temp_home
+    ):
+        h = self._fleet(temp_home, 7)
+        outcome = h.tick_with_usage({
+            "3": _max_now(82, 11, 8),
+            "7": _seat_now(8, 1, 0, 166),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_no_pair_of_logins_trades_places(self, temp_home):
+        """Whatever the engine moves to, it does not move straight back."""
+        shapes = [
+            _seat_now(p5, p7, 0, week)
+            for p5 in (0, 40, 70) for p7 in (5, 45, 85) for week in (4, 20, 60, 150)
+        ] + [_max_now(p7, 0, week) for p7 in (5, 60, 90) for week in (6, 30, 150)]
+        h = self._fleet(temp_home, 7, cooldown_seconds=0.0)
+        engine = h.engine
+        now = h.clock.now
+
+        def leaves(active: dict, other: dict, a: str, b: str) -> bool:
+            usage = {a: active, b: other}
+            ordered, _, _ = engine._rank_candidates(
+                trigger="consume-first", consume_first=True,
+                oauth_candidates=[b], no_return=None, usage=usage,
+                headroom={a: 50.0, b: 50.0}, current=a, active_headroom=50.0,
+                settings=h.settings, now=now,
+            )
+            return bool(ordered)
+
+        for x in shapes:
+            for y in shapes:
+                a = "7" if "five_hour" in x else "3"
+                b = "8" if "five_hour" in y else "4"
+                assert not (leaves(x, y, a, b) and leaves(y, x, b, a)), (x, y)
+
+
 class TestClosingWeekPlanner:
     """`_closing_week` on its own: earliest deadline first."""
 
